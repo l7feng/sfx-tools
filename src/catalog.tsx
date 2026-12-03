@@ -149,7 +149,7 @@ function Catalog(){
    const before=seen[job.id];seen[job.id]=job.status;
    if(!before||before===job.status)continue;
    const place=displayPath(job.root);
-   if(job.status==='completed')notify('success','导入完成',`新增 ${job.added} · 更新 ${job.updated} · ${place}`);
+   if(job.status==='completed')notify('success','导入完成',`新增 ${job.added} · 更新 ${job.updated}${job.removed?` · 清理 ${job.removed}`:''} · ${place}`);
    else if(['completed_with_errors','failed','interrupted'].includes(job.status))notify('error','导入未完成',`${job.failed} 项失败 · ${place}`);
    else if(job.status==='cancelled')notify('warning','导入已取消',place);
   }

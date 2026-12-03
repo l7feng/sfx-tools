@@ -39,7 +39,7 @@
 
 启动 `src-tauri/target/debug/sound-workbench.exe`。原生主入口提供SQLite目录与后台扫描；浏览器默认仍显示演示样稿。`?catalog`是目录页，`?demo`是样稿，`?probe`保留技术探针。SQLite内嵌编译，无需另装服务。
 
-添加素材库：粘贴绝对文件夹路径，检查目录后启动。目录分页100条，筛选仅当前页。任务面板支持取消、继续与重新扫描；不修改源音频、不跟随目录联接。数据库由Tauri app_local_data_dir提供，应用标识local.soundworkbench.desktop，首次启动创建catalog.sqlite；同库只允许一个进程。元数据未知时长按未知显示，播放器本阶段未接入。
+添加素材库：粘贴绝对文件夹路径，检查目录后启动。目录分页100条，筛选仅当前页。任务面板支持取消、继续与重新扫描；重扫收尾会清掉确认已消失的素材与死目录（0.1.55）；不修改源音频、不跟随目录联接。数据库由Tauri app_local_data_dir提供，应用标识local.soundworkbench.desktop，首次启动创建catalog.sqlite；同库只允许一个进程。元数据未知时长按未知显示，播放器本阶段未接入。
 
 12项前端逻辑测试与16个Rust用例分别通过；原生调试构建通过。测试证据build/s1.2-validation。万条测试为46字节合成WAV，不代表真实库吞吐。新版窗口及IPC仍待用户手动验收，知识库08提供步骤。
 ## 导入体验增强

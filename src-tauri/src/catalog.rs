@@ -37,10 +37,10 @@ pub struct AvailabilityReport { pub checked:u64, pub available:u64, pub missing:
 #[derive(Debug, Serialize, Clone)]
 pub struct ImportJob {
     pub id: String, pub root: String, pub status: String, pub discovered: u64,
-    pub processed: u64, pub added: u64, pub updated: u64, pub skipped: u64,
+    pub processed: u64, pub added: u64, pub updated: u64, pub removed: u64, pub skipped: u64,
     pub failed: u64, pub error: Option<String>, pub library:String,
 }
-impl Default for ImportJob{fn default()->Self{Self{id:String::new(),root:String::new(),status:String::new(),discovered:0,processed:0,added:0,updated:0,skipped:0,failed:0,error:None,library:"sound".into()}}}
+impl Default for ImportJob{fn default()->Self{Self{id:String::new(),root:String::new(),status:String::new(),discovered:0,processed:0,added:0,updated:0,removed:0,skipped:0,failed:0,error:None,library:"sound".into()}}}
 
 fn err(e: impl std::fmt::Display) -> String { e.to_string() }
 fn now() -> String { SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos().to_string() }
@@ -127,6 +127,9 @@ impl CatalogState {
                 CREATE INDEX IF NOT EXISTS asset_libraries_scope ON asset_libraries(library,asset_id);").map_err(err)?;
             let has_job_library=tx.prepare("PRAGMA table_info(jobs)").map_err(err)?.query_map([],|r|r.get::<_,String>(1)).map_err(err)?.collect::<Result<Vec<_>,_>>().map_err(err)?.iter().any(|name|name=="library");
             if !has_job_library{tx.execute_batch("ALTER TABLE jobs ADD COLUMN library TEXT NOT NULL DEFAULT 'sound' CHECK(library IN ('sound','music'));").map_err(err)?;}
+            // 0.1.55：重扫收尾清理的条数。旧库补列，历史任务一律记 0，不推算。
+            let has_job_removed=tx.prepare("PRAGMA table_info(jobs)").map_err(err)?.query_map([],|r|r.get::<_,String>(1)).map_err(err)?.collect::<Result<Vec<_>,_>>().map_err(err)?.iter().any(|name|name=="removed");
+            if !has_job_removed{tx.execute_batch("ALTER TABLE jobs ADD COLUMN removed INTEGER NOT NULL DEFAULT 0;").map_err(err)?;}
             let migrated:Option<String>=tx.query_row("SELECT value FROM meta WHERE key='asset_libraries_revision'",[],|r|r.get(0)).optional().map_err(err)?;
             if migrated.as_deref()!=Some("1"){
                 // 仅第一次升级把既有素材归入音效库；不按名称猜测类别，不污染以后单独导入的音乐库。
@@ -164,7 +167,7 @@ impl CatalogState {
         let id = resume.unwrap_or_else(|| Uuid::new_v4().to_string());
         let job = ImportJob { id:id.clone(), root:root.clone(), status:"running".into(),library:library.clone(), ..Default::default() };
         conn.execute("INSERT INTO jobs(id,root,status,created,changed,library) VALUES(?1,?2,'running',?3,?3,?4)
-            ON CONFLICT(id) DO UPDATE SET status='running',discovered=0,processed=0,added=0,updated=0,skipped=0,failed=0,error=NULL,changed=excluded.changed",
+            ON CONFLICT(id) DO UPDATE SET status='running',discovered=0,processed=0,added=0,updated=0,removed=0,skipped=0,failed=0,error=NULL,changed=excluded.changed",
             params![id,root,now(),library]).map_err(err)?;
         let cancel = Arc::new(AtomicBool::new(false));
         *active = Some(Active { id:id.clone(),cancel:cancel.clone() });
@@ -276,8 +279,8 @@ fn metadata_audio(path:&Path) -> Result<(u32,u16,Option<f64>),String> {
 }
 fn save_progress(conn:&Connection,job:&ImportJob) -> Result<(),String> {
     conn.execute("UPDATE jobs SET status=CASE WHEN status='cancelling' AND ?1='running' THEN status ELSE ?1 END,
-        discovered=?2,processed=?3,added=?4,updated=?5,skipped=?6,failed=?7,error=?8,changed=?9 WHERE id=?10",
-        params![job.status,job.discovered,job.processed,job.added,job.updated,job.skipped,job.failed,job.error,now(),job.id]).map_err(err)?;
+        discovered=?2,processed=?3,added=?4,updated=?5,removed=?6,skipped=?7,failed=?8,error=?9,changed=?10 WHERE id=?11",
+        params![job.status,job.discovered,job.processed,job.added,job.updated,job.removed,job.skipped,job.failed,job.error,now(),job.id]).map_err(err)?;
     Ok(())
 }
 fn record_file(conn:&Connection,path:&Path,format:&str,job:&mut ImportJob) -> Result<(),String> {
@@ -328,17 +331,58 @@ fn record_file(conn:&Connection,path:&Path,format:&str,job:&mut ImportJob) -> Re
     if status=="error"{job.failed+=1;}
     Ok(())
 }
+/// 记录指向的路径是否已在磁盘上真正消失：文件不存在，且向上找到的最近一个仍存在的祖先目录
+/// 确实在本次扫描中枚举成功。离线盘、权限不足、目录联接、读到一半出错的子树都判「不确定」，保留记录。
+fn vanished(path:&Path,enumerated:&std::collections::HashSet<PathBuf>)->bool{
+    if fs::symlink_metadata(path).is_ok(){return false;}
+    let mut current=path.parent();
+    while let Some(directory)=current{
+        match fs::symlink_metadata(directory){
+            Ok(metadata)=>{return metadata.is_dir()&&enumerated.contains(directory);}
+            Err(_)=>{current=directory.parent();}
+        }
+    }
+    false
+}
+/// 0.1.55 重扫收尾：把 root 之下、本次确认已消失的素材记录连同目录登记与常用路径一起清掉。
+/// 只认「枚举成功的目录」作证据，不按名字猜测重命名，也不碰本次扫描范围之外的记录。
+fn prune_vanished(conn:&Connection,root:&Path,enumerated:&std::collections::HashSet<PathBuf>)->Result<u64,String>{
+    let root_text=path_string(root)?;
+    let prefix=folder_prefix(Some(root_text.as_str()))?.ok_or("扫描根目录无效")?;
+    let mut gone=Vec::new();
+    {
+        let mut stmt=conn.prepare("SELECT id,path FROM assets WHERE substr(path,1,length(?1))=?1").map_err(err)?;
+        let rows=stmt.query_map([prefix.as_str()],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).map_err(err)?;
+        for row in rows{let (id,path)=row.map_err(err)?;if vanished(Path::new(&path),enumerated){gone.push(id);}}
+    }
+    let tx=conn.unchecked_transaction().map_err(err)?;
+    for id in &gone{tx.execute("DELETE FROM assets WHERE id=?1",[id]).map_err(err)?;}
+    // 死目录不该继续在目录树里当空节点：目录登记与常用路径只清本次范围内已消失的那些。
+    for table in ["catalog_directories","pinned_paths"]{
+        let mut stmt=tx.prepare(&format!("SELECT path FROM {table} WHERE substr(path,1,length(?1))=?1")).map_err(err)?;
+        let paths=stmt.query_map([prefix.as_str()],|r|r.get::<_,String>(0)).map_err(err)?.collect::<Result<Vec<_>,_>>().map_err(err)?;
+        drop(stmt);
+        for path in paths{if vanished(Path::new(&path),enumerated){tx.execute(&format!("DELETE FROM {table} WHERE path=?1"),[&path]).map_err(err)?;}}
+    }
+    tx.commit().map_err(err)?;
+    Ok(gone.len() as u64)
+}
 fn scan(db:&Path,mut job:ImportJob,cancel:&AtomicBool)->Result<(),String> {
     let conn=connection(db)?;
-    let mut directories=vec![PathBuf::from(&job.root)];
+    // 统一从规范路径出发：记录里的 path_key 也是规范路径，收尾清理才比得上。
+    let root=fs::canonicalize(Path::new(&job.root)).map_err(|e|format!("扫描根目录不可访问：{e}"))?;
+    // 只有整目录枚举成功的路径才可作为「文件确实消失」的证据。
+    let mut enumerated=std::collections::HashSet::new();
+    let mut directories=vec![root.clone()];
     while let Some(directory)=directories.pop() {
         if cancel.load(Ordering::SeqCst){break;}
         let entries=match fs::read_dir(&directory){Ok(e)=>e,Err(e)=>{job.failed+=1;job.error=Some(format!("{}：{e}",directory.display()));save_progress(&conn,&job)?;continue;}};
+        let mut intact=true;
         for entry in entries {
             if cancel.load(Ordering::SeqCst){break;}
-            let entry=match entry{Ok(e)=>e,Err(e)=>{job.failed+=1;job.error=Some(format!("目录条目读取失败：{e}"));continue;}};
+            let entry=match entry{Ok(e)=>e,Err(e)=>{intact=false;job.failed+=1;job.error=Some(format!("目录条目读取失败：{e}"));continue;}};
             let path=entry.path();
-            let metadata=match fs::symlink_metadata(&path){Ok(m)=>m,Err(e)=>{job.failed+=1;job.error=Some(format!("{}：{e}",path.display()));continue;}};
+            let metadata=match fs::symlink_metadata(&path){Ok(m)=>m,Err(e)=>{intact=false;job.failed+=1;job.error=Some(format!("{}：{e}",path.display()));continue;}};
             if is_reparse(&metadata){continue;}
             if metadata.is_dir(){directories.push(path);continue;}
             if !metadata.is_file(){continue;}
@@ -349,8 +393,16 @@ fn scan(db:&Path,mut job:ImportJob,cancel:&AtomicBool)->Result<(),String> {
                 if job.processed % 32 == 0 {save_progress(&conn,&job)?;}
             }
         }
+        if intact&&!cancel.load(Ordering::SeqCst){
+            // 原样与规范两种写法都记，兼容历史库里的非规范路径。
+            enumerated.insert(directory.clone());
+            if let Ok(canonical)=fs::canonicalize(&directory){enumerated.insert(canonical);}
+        }
     }
-    job.status=if cancel.load(Ordering::SeqCst){"cancelled"}else if job.failed>0{"completed_with_errors"}else{"completed"}.into();
+    let cancelled=cancel.load(Ordering::SeqCst);
+    // 取消的扫描只保留进度，不做删除；文件夹改名、外删文件造成的旧占位在正常收尾时清掉。
+    if !cancelled{job.removed=prune_vanished(&conn,&root,&enumerated)?;}
+    job.status=if cancelled{"cancelled"}else if job.failed>0{"completed_with_errors"}else{"completed"}.into();
     save_progress(&conn,&job)
 }
 
@@ -565,8 +617,8 @@ fn assign_library(db:&Path,ids:Vec<String>,library:&str)->Result<u64,String>{
 }
 fn jobs(db:&Path)->Result<Vec<ImportJob>,String> {
     let conn=connection(db)?;
-    let mut stmt=conn.prepare("SELECT id,root,status,discovered,processed,added,updated,skipped,failed,error,library FROM jobs ORDER BY changed DESC LIMIT 50").map_err(err)?;
-    let result=stmt.query_map([],|r|Ok(ImportJob{id:r.get(0)?,root:r.get(1)?,status:r.get(2)?,discovered:r.get(3)?,processed:r.get(4)?,added:r.get(5)?,updated:r.get(6)?,skipped:r.get(7)?,failed:r.get(8)?,error:r.get(9)?,library:r.get(10)?})).map_err(err)?.collect::<Result<Vec<_>,_>>().map_err(err)?;
+    let mut stmt=conn.prepare("SELECT id,root,status,discovered,processed,added,updated,removed,skipped,failed,error,library FROM jobs ORDER BY changed DESC LIMIT 50").map_err(err)?;
+    let result=stmt.query_map([],|r|Ok(ImportJob{id:r.get(0)?,root:r.get(1)?,status:r.get(2)?,discovered:r.get(3)?,processed:r.get(4)?,added:r.get(5)?,updated:r.get(6)?,removed:r.get(7)?,skipped:r.get(8)?,failed:r.get(9)?,error:r.get(10)?,library:r.get(11)?})).map_err(err)?.collect::<Result<Vec<_>,_>>().map_err(err)?;
     Ok(result)
 }
 
@@ -1245,6 +1297,66 @@ mod tests {
         let f=Fixture::new();let _state=f.state();f.wav("offline.wav");direct(&f,"offline",&AtomicBool::new(false));let before=list_page(&f.db,0,100).unwrap().items.remove(0);
         let parked=f.root.join("parked-audio");fs::rename(f.audio(),&parked).unwrap();let report=check_availability(&f.db,None).unwrap();assert_eq!(report.unavailable,1);assert_eq!(list_page(&f.db,0,100).unwrap().items[0].status,"unavailable");
         fs::rename(&parked,f.audio()).unwrap();let report=check_availability(&f.db,None).unwrap();assert_eq!(report.available,1);let after=list_page(&f.db,0,100).unwrap().items.remove(0);assert_eq!(after.id,before.id);assert_eq!(after.status,"ready");assert_eq!(fs::read(f.audio().join("offline.wav")).unwrap(),wav());
+    }
+    // 0.1.55：外删文件后重扫，不再留下旧文件占位，连同收藏/标签一起清掉。
+    #[test]
+    fn rescan_drops_deleted_files_and_their_annotations(){
+        let f=Fixture::new();let _state=f.state();f.wav("keep.wav");f.wav("gone.wav");
+        direct(&f,"delete-before",&AtomicBool::new(false));
+        let gone=list_page(&f.db,0,100).unwrap().items.into_iter().find(|item|item.name=="gone.wav").unwrap();
+        set_favorite(&f.db,&gone.id,true).unwrap();set_tags(&f.db,&gone.id,vec!["门".into()]).unwrap();
+        fs::remove_file(f.audio().join("gone.wav")).unwrap();
+        let job=direct(&f,"delete-after",&AtomicBool::new(false));
+        assert_eq!(job.removed,1);assert_eq!(job.status,"completed");
+        let page=list_page(&f.db,0,100).unwrap();assert_eq!(page.total,1);assert_eq!(page.items[0].name,"keep.wav");
+        let conn=connection(&f.db).unwrap();
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM user_metadata WHERE asset_id=?1",[&gone.id],|r|r.get::<_,i64>(0)).unwrap(),0);
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM asset_libraries WHERE asset_id=?1",[&gone.id],|r|r.get::<_,i64>(0)).unwrap(),0);
+    }
+    // 0.1.55：外部给文件夹改名后重扫，旧目录节点与旧路径记录一起消失，新路径正常入库。
+    #[test]
+    fn rescan_drops_old_folder_after_external_rename(){
+        let f=Fixture::new();let _state=f.state();let old=f.audio().join("old");fs::create_dir_all(&old).unwrap();fs::write(old.join("shot.wav"),wav()).unwrap();
+        assert_eq!(direct(&f,"rename-before",&AtomicBool::new(false)).added,1);
+        fs::rename(&old,f.audio().join("new")).unwrap();
+        let job=direct(&f,"rename-after",&AtomicBool::new(false));
+        assert_eq!(job.removed,1);assert_eq!(job.added,1);
+        let page=list_page(&f.db,0,100).unwrap();assert_eq!(page.total,1);
+        assert!(page.items[0].path.contains("\\new\\"),"{}",page.items[0].path);
+        let nodes=folder_nodes(&f.db).unwrap();
+        assert!(nodes.iter().any(|node|node.path.ends_with("\\new")),"{nodes:?}");
+        assert!(!nodes.iter().any(|node|node.path.ends_with("\\old")),"{nodes:?}");
+    }
+    // 取消的扫描不删任何记录；本次根目录之外的记录也不受牵连（离线盘同理）。
+    #[test]
+    fn cancelled_scan_and_out_of_scope_records_are_never_pruned(){
+        let f=Fixture::new();let _state=f.state();f.wav("stay.wav");
+        direct(&f,"scope-before",&AtomicBool::new(false));
+        fs::remove_file(f.audio().join("stay.wav")).unwrap();
+        let cancelled=direct(&f,"scope-cancel",&AtomicBool::new(true));
+        assert_eq!(cancelled.status,"cancelled");assert_eq!(cancelled.removed,0);assert_eq!(list_page(&f.db,0,100).unwrap().total,1);
+        let outside=f.root.join("elsewhere").join("x.wav");
+        {let conn=connection(&f.db).unwrap();conn.execute("INSERT INTO assets(id,path_key,path,name,format,size,modified,status) VALUES('outside','outside',?1,'x.wav','WAV',1,'1','ready')",[path_string(&outside).unwrap()]).unwrap();}
+        let job=direct(&f,"scope-after",&AtomicBool::new(false));
+        assert_eq!(job.removed,1);
+        let page=list_page(&f.db,0,100).unwrap();assert_eq!(page.total,1);assert_eq!(page.items[0].id,"outside");
+    }
+    // 目录登记与常用路径里的死目录同样在重扫收尾时清掉，目录树不再留空节点。
+    #[test]
+    fn rescan_clears_dead_directory_registration_and_pin(){
+        let f=Fixture::new();let _state=f.state();
+        let gone=f.audio().join("gone-dir");fs::create_dir(&gone).unwrap();
+        let gone_text=path_string(&fs::canonicalize(&gone).unwrap()).unwrap();
+        {let conn=connection(&f.db).unwrap();
+         conn.execute("INSERT INTO catalog_directories(path,library) VALUES(?1,'sound')",[&gone_text]).unwrap();
+         conn.execute("INSERT INTO pinned_paths(library,path,created) VALUES('sound',?1,'0')",[&gone_text]).unwrap();}
+        assert!(folder_nodes(&f.db).unwrap().iter().any(|node|node.path==gone_text));
+        fs::remove_dir(&gone).unwrap();
+        assert_eq!(direct(&f,"dead-dir",&AtomicBool::new(false)).status,"completed");
+        let conn=connection(&f.db).unwrap();
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM catalog_directories",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM pinned_paths",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+        assert!(!folder_nodes(&f.db).unwrap().iter().any(|node|node.path==gone_text));
     }
     #[test]
     #[cfg(windows)]

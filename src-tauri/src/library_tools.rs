@@ -115,7 +115,7 @@ fn playlist_add(db:&Path,playlist_id:&str,ids:Vec<String>)->Result<u64,String>{
     let mut added=0;for id in ids{added+=tx.execute("INSERT OR IGNORE INTO playlist_items(playlist_id,asset_id,added) VALUES(?1,?2,?3)",params![playlist_id,id,now()]).map_err(err)? as u64;}
     tx.commit().map_err(err)?;Ok(added)
 }
-/// 仅在显式试听成功后调用；仅保留最近500条不同素材。
+/// 仅在显式试听成功后调用；仅保留最近100条不同素材（0.1.51 起由 500 收到 100）。
 pub(crate) fn record_history(db:&Path,id:&str)->Result<(),String>{
     let mut conn=connection(db)?;let tx=conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(err)?;
     let changed=tx.execute("INSERT INTO play_history(asset_id,played_at) SELECT id,?2 FROM assets WHERE id=?1 ON CONFLICT(asset_id) DO UPDATE SET played_at=excluded.played_at",params![id,now()]).map_err(err)?;
@@ -254,7 +254,7 @@ mod tests{
         let mut conn=connection(&f.db).unwrap();let tx=conn.transaction().unwrap();
         for i in 0..501{let id=format!("old-{i:03}");tx.execute("INSERT INTO assets(id,path_key,path,name,format,size,modified,status) VALUES(?1,?1,?1,?1,'WAV',1,'1','ready')",[&id]).unwrap();tx.execute("INSERT INTO play_history(asset_id,played_at) VALUES(?1,?2)",params![id,format!("{i:020}")]).unwrap();}
         tx.commit().unwrap();record_history(&f.db,"latest").unwrap();record_history(&f.db,"latest").unwrap();
-        assert_eq!(conn.query_row::<u64,_,_>("SELECT COUNT(*) FROM play_history",[],|r|r.get(0)).unwrap(),500);
+        assert_eq!(conn.query_row::<u64,_,_>("SELECT COUNT(*) FROM play_history",[],|r|r.get(0)).unwrap(),100);
         assert!(!conn.query_row::<bool,_,_>("SELECT EXISTS(SELECT 1 FROM play_history WHERE asset_id='old-000')",[],|r|r.get(0)).unwrap());
         assert_eq!(search_page(&f.db,0,10,SearchFilter{history_only:true,..Default::default()}).unwrap().items[0].id,"latest");
     }

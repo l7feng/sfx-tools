@@ -61,7 +61,7 @@ export function TaskDrawer({jobs,hide,open,busy,onClose,onCancel,onResume,onReve
      </div>
      <div className="task-path" title={displayPath(job.root)}>{displayPath(job.root)}</div>
      <div className={`task-bar${job.status==='completed'?' is-done':FAILED.includes(job.status)?' is-bad':''}`} aria-hidden="true"><i style={{width:`${percent}%`}}/></div>
-     <div className="task-stat">{KIND[job.status]??job.status} · {job.processed}/{job.discovered} · 新增 {job.added}{job.failed?` · 失败 ${job.failed}`:''}</div>     <div className="task-acts">
+     <div className="task-stat">{KIND[job.status]??job.status} · {job.processed}/{job.discovered} · 新增 {job.added}{job.removed?` · 清理 ${job.removed}`:''}{job.failed?` · 失败 ${job.failed}`:''}</div>     <div className="task-acts">
       {running&&<button disabled={busy} onClick={()=>onCancel(job.id)}>取消</button>}
       {!running&&resumable(job)&&<button disabled={busy} onClick={()=>onResume(job)}>继续扫描</button>}
       <button disabled={busy} onClick={()=>onReveal(job.root)}>打开目录</button>

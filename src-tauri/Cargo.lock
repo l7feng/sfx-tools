@@ -3176,7 +3176,7 @@ dependencies = [
 
 [[package]]
 name = "sfx-tools"
-version = "0.1.54"
+version = "0.1.55"
 dependencies = [
  "cpal",
  "drag",

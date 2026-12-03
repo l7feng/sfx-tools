@@ -210,7 +210,7 @@ export function ToolsWindow({open,onClose,native,ids,selected,library,tool,onToo
       {current.id==='pt'&&<SmartTools native={native} ids={ids} initiallyOpen/>}
       {current.id==='maintenance'&&<section className="manager-panel">
        <h3>素材库维护</h3>
-       <p>检查已登记文件是否仍可访问，保留缺失记录和用户标注，不自动删除任何素材。</p>
+       <p>检查已登记文件是否仍可访问；这里只标记缺失、变化与不可访问，保留标注不删除。重新扫描某个文件夹时会自动清掉确认已消失的素材与死目录（连同其收藏、标签与播放列表关联）。</p>
        <div className="manager-panel-row"><button disabled={!native||busy} onClick={onCheck}>检查所有已登记素材</button><button onClick={onJobs}>查看导入任务</button></div>
       </section>}
       {current.id==='info'&&<section className="manager-panel">
