@@ -1,6 +1,6 @@
 import React,{useEffect,useMemo,useRef,useState} from 'react';
 import {invoke} from '@tauri-apps/api/core';
-import type {CatalogAsset} from './catalog-client';
+import type {CatalogAsset,AnalysisStatus} from './catalog-client';
 import {formatBytes,displayPath} from './catalog-client';
 import {timeLabel} from './demo-data';
 import {FoundationTools} from './foundation-tools';
@@ -40,6 +40,24 @@ function sinceLabel(stamp:number){
  if(diff<3_600_000)return`${Math.floor(diff/60_000)} 分钟前`;
  if(diff<86_400_000)return`${Math.floor(diff/3_600_000)} 小时前`;
  const date=new Date(stamp);return`${String(date.getMonth()+1).padStart(2,'0')}-${String(date.getDate()).padStart(2,'0')} ${String(date.getHours()).padStart(2,'0')}:${String(date.getMinutes()).padStart(2,'0')}`;
+}
+
+/** 音乐库 BPM／调性：导入后自动排队，这里补历史并显示进度（轮询 analysis_status）。 */
+function BpmKeyAnalysis({native}:{native:boolean}){
+ const [status,setStatus]=useState<AnalysisStatus|null>(null);
+ const [error,setError]=useState('');
+ const [busy,setBusy]=useState(false);
+ async function load(){try{setStatus(await invoke<AnalysisStatus>('analysis_status'));}catch(e){setError(String(e));}}
+ useEffect(()=>{if(!native)return;void load();const timer=setInterval(()=>{void load();},2000);return ()=>clearInterval(timer);},[native]);
+ async function start(){setBusy(true);setError('');try{await invoke('analysis_start',{library:'music'});await load();}catch(e){setError(String(e));}finally{setBusy(false);}}
+ async function stop(){setError('');try{await invoke('analysis_cancel');await load();}catch(e){setError(String(e));}}
+ const running=!!status?.running,total=status?.total??0,done=status?.done??0,failed=status?.failed??0;
+ return <div className="manager-panel-row">
+  <button disabled={!native||busy||running} onClick={()=>void start()}>{running?'分析中…':'分析音乐库 BPM／调性'}</button>
+  {running&&<button onClick={()=>void stop()}>取消分析</button>}
+  <p className="manager-hint">{running?`已分析 ${done}/${total||'…'}${failed?` · 失败 ${failed}`:''}${status?.current?` · ${status.current.split(/[\\/]/).filter(Boolean).at(-1)}`:''}`:done?`上次分析 ${done} 条${failed?` · 失败 ${failed}`:''}`:'导入音乐库后会自动分析新素材；这里只补还没分析过的历史记录。'}</p>
+  {error&&<p className="manager-hint" role="alert">{error}</p>}
+ </div>;
 }
 
 /**
@@ -212,6 +230,7 @@ export function ToolsWindow({open,onClose,native,ids,selected,library,tool,onToo
        <h3>素材库维护</h3>
        <p>检查已登记文件是否仍可访问；这里只标记缺失、变化与不可访问，保留标注不删除。重新扫描某个文件夹时会自动清掉确认已消失的素材与死目录（连同其收藏、标签与播放列表关联）。</p>
        <div className="manager-panel-row"><button disabled={!native||busy} onClick={onCheck}>检查所有已登记素材</button><button onClick={onJobs}>查看导入任务</button></div>
+       <BpmKeyAnalysis native={native}/>
       </section>}
       {current.id==='info'&&<section className="manager-panel">
        <h3>音频信息</h3>

@@ -1,4 +1,13 @@
-export type CatalogAsset={id:string;path:string;name:string;format:string;size:number;modified:string;rate:number|null;channels:number|null;duration:number|null;status:string;error:string|null;favorite:boolean;favorite_group?:string|null;tags:string[]};
+export type CatalogAsset={id:string;path:string;name:string;format:string;size:number;modified:string;rate:number|null;channels:number|null;duration:number|null;status:string;error:string|null;favorite:boolean;favorite_group?:string|null;tags:string[];
+ /** 0.1.56 音乐库分析：算法估算值，只作候选；人工标签优先。 */
+ bpm?:number|null;musicalKey?:string|null;bpmConfidence?:number|null;keyConfidence?:number|null;keyAlt?:string|null};
+/** 算法调性（"C major" / "A# minor"）转中文，和人工标签区分开。 */
+export function keyLabel(value:string){
+ const [note,...rest]=value.trim().split(/\s+/);
+ const mode=rest.join(' ').toLowerCase();
+ return `${note} ${mode==='major'?'大调':mode==='minor'?'小调':rest.join(' ')}`.trim();
+}
+export type AnalysisStatus={running:boolean;total:number;done:number;failed:number;current:string|null;finishedAt:string|null};
 export type CatalogPage={items:CatalogAsset[];total:number};
 export type FolderNode={path:string;parent:string|null;name:string;count:number};
 export function displayPath(path:string){return path.startsWith('\\\\?\\UNC\\')?'\\\\'+path.slice(8):path.startsWith('\\\\?\\')?path.slice(4):path;}

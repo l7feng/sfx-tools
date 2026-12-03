@@ -27,6 +27,9 @@ pub struct CatalogItem {
     pub size: u64, pub modified: String, pub rate: Option<u32>, pub channels: Option<u16>,
     pub duration: Option<f64>, pub status: String, pub error: Option<String>,
     pub favorite: bool, pub favorite_group: Option<String>, pub tags: Vec<String>,
+    /// 0.1.56 音乐库分析：算法估算值，只作候选；人工标签在展示层优先。
+    pub bpm: Option<f64>, pub musical_key: Option<String>, pub bpm_confidence: Option<f32>,
+    pub key_confidence: Option<f32>, pub key_alt: Option<String>,
 }
 #[derive(Debug, Serialize)]
 pub struct CatalogPage { pub items: Vec<CatalogItem>, pub total: u64 }
@@ -46,7 +49,7 @@ fn err(e: impl std::fmt::Display) -> String { e.to_string() }
 fn now() -> String { SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos().to_string() }
 fn validate_library(library:&str)->Result<&str,String>{match library{"sound"|"music"=>Ok(library),_=>Err("素材库只能是sound（音效库）或music（音乐库）。".into())}}
 
-fn connection(path: &Path) -> Result<Connection, String> {
+pub(crate) fn connection(path: &Path) -> Result<Connection, String> {
     let conn = Connection::open(path).map_err(err)?;
     conn.busy_timeout(Duration::from_secs(5)).map_err(err)?;
     conn.pragma_update(None, "foreign_keys", "ON").map_err(err)?;
@@ -117,6 +120,15 @@ impl CatalogState {
                 .query_map([],|r|r.get::<_,String>(1)).map_err(err)?
                 .collect::<Result<Vec<_>,_>>().map_err(err)?.iter().any(|name|name=="meta_search");
             if !has_meta_search{conn.execute_batch("ALTER TABLE assets ADD COLUMN meta_search TEXT;").map_err(err)?;}
+        }
+        // 0.1.56：BPM／调性估算列。旧库补列；analyzed_at 为 NULL 表示还没分析过。
+        {
+            let columns=conn.prepare("PRAGMA table_info(assets)").map_err(err)?
+                .query_map([],|r|r.get::<_,String>(1)).map_err(err)?
+                .collect::<Result<Vec<_>,_>>().map_err(err)?;
+            for (name,ddl) in [("bpm","ALTER TABLE assets ADD COLUMN bpm REAL;"),("musical_key","ALTER TABLE assets ADD COLUMN musical_key TEXT;"),("bpm_confidence","ALTER TABLE assets ADD COLUMN bpm_confidence REAL;"),("key_confidence","ALTER TABLE assets ADD COLUMN key_confidence REAL;"),("key_alt","ALTER TABLE assets ADD COLUMN key_alt TEXT;"),("analyzed_at","ALTER TABLE assets ADD COLUMN analyzed_at TEXT;")]{
+                if !columns.iter().any(|column|column==name){conn.execute_batch(ddl).map_err(err)?;}
+            }
         }
         {
             let tx=conn.transaction().map_err(err)?;
@@ -403,7 +415,13 @@ fn scan(db:&Path,mut job:ImportJob,cancel:&AtomicBool)->Result<(),String> {
     // 取消的扫描只保留进度，不做删除；文件夹改名、外删文件造成的旧占位在正常收尾时清掉。
     if !cancelled{job.removed=prune_vanished(&conn,&root,&enumerated)?;}
     job.status=if cancelled{"cancelled"}else if job.failed>0{"completed_with_errors"}else{"completed"}.into();
-    save_progress(&conn,&job)
+    save_progress(&conn,&job)?;
+    // 音乐库：导入收尾后把本次范围内还没分析过的素材排进后台队列，不阻塞导入完成提示。
+    if !cancelled&&job.library=="music"{
+        let root_text=path_string(&root).unwrap_or_default();
+        let _=crate::bpm_key::enqueue(db.to_path_buf(),"music",Some(root_text));
+    }
+    Ok(())
 }
 
 fn remember_path(db:&Path,root:&str)->Result<(),String>{
@@ -545,13 +563,13 @@ fn search_page(db:&Path,offset:usize,limit:usize,filter:SearchFilter<'_>)->Resul
     let total=tx.query_row(&format!("SELECT COUNT(*){from}WHERE {predicate}"),rusqlite::params_from_iter(values.iter()),|r|r.get(0)).map_err(err)?;
     values.push(Value::Integer(limit.clamp(1,500) as i64));let limit_parameter=values.len();
     values.push(Value::Integer(offset.min(i64::MAX as usize) as i64));let offset_parameter=values.len();
-    let sql=format!("SELECT a.id,a.path,a.name,a.format,a.size,a.modified,a.rate,a.channels,a.duration,a.status,a.error,COALESCE(m.favorite,0),COALESCE(m.tags,'[]'),COALESCE(m.favorite_group,''){from}WHERE {predicate} ORDER BY {order} LIMIT ?{limit_parameter} OFFSET ?{offset_parameter}");
+    let sql=format!("SELECT a.id,a.path,a.name,a.format,a.size,a.modified,a.rate,a.channels,a.duration,a.status,a.error,COALESCE(m.favorite,0),COALESCE(m.tags,'[]'),COALESCE(m.favorite_group,''),a.bpm,a.musical_key,a.bpm_confidence,a.key_confidence,a.key_alt{from}WHERE {predicate} ORDER BY {order} LIMIT ?{limit_parameter} OFFSET ?{offset_parameter}");
     let mut stmt=tx.prepare(&sql).map_err(err)?;
     let items=stmt.query_map(rusqlite::params_from_iter(values.iter()),|r|{
         let raw:String=r.get(12)?;
         let tags=serde_json::from_str(&raw).map_err(|e|rusqlite::Error::FromSqlConversionFailure(12,rusqlite::types::Type::Text,Box::new(e)))?;
         let group:String=r.get(13)?;
-        Ok(CatalogItem{id:r.get(0)?,path:r.get(1)?,name:r.get(2)?,format:r.get(3)?,size:r.get(4)?,modified:r.get(5)?,rate:r.get(6)?,channels:r.get(7)?,duration:r.get(8)?,status:r.get(9)?,error:r.get(10)?,favorite:r.get(11)?,favorite_group:if group.is_empty(){None}else{Some(group)},tags})
+        Ok(CatalogItem{id:r.get(0)?,path:r.get(1)?,name:r.get(2)?,format:r.get(3)?,size:r.get(4)?,modified:r.get(5)?,rate:r.get(6)?,channels:r.get(7)?,duration:r.get(8)?,status:r.get(9)?,error:r.get(10)?,favorite:r.get(11)?,favorite_group:if group.is_empty(){None}else{Some(group)},tags,bpm:r.get(14)?,musical_key:r.get(15)?,bpm_confidence:r.get(16)?,key_confidence:r.get(17)?,key_alt:r.get(18)?})
     }).map_err(err)?.collect::<Result<Vec<_>,_>>().map_err(err)?;
     drop(stmt);tx.commit().map_err(err)?;
     Ok(CatalogPage{items,total})
@@ -769,10 +787,10 @@ pub async fn catalog_get_items(ids:Vec<String>,state:tauri::State<'_,CatalogStat
         let conn=connection(&db)?;let mut items=Vec::new();let mut seen=std::collections::HashSet::new();
         for id in ids{
             if !seen.insert(id.clone()){continue;}
-            let item=conn.query_row("SELECT a.id,a.path,a.name,a.format,a.size,a.modified,a.rate,a.channels,a.duration,a.status,a.error,COALESCE(u.favorite,0),COALESCE(u.tags,'[]'),COALESCE(u.favorite_group,'') FROM assets a LEFT JOIN user_metadata u ON a.id=u.asset_id WHERE a.id=?1",[id],|r|{
+            let item=conn.query_row("SELECT a.id,a.path,a.name,a.format,a.size,a.modified,a.rate,a.channels,a.duration,a.status,a.error,COALESCE(u.favorite,0),COALESCE(u.tags,'[]'),COALESCE(u.favorite_group,''),a.bpm,a.musical_key,a.bpm_confidence,a.key_confidence,a.key_alt FROM assets a LEFT JOIN user_metadata u ON a.id=u.asset_id WHERE a.id=?1",[id],|r|{
                 let tags:String=r.get(12)?;let tags=serde_json::from_str(&tags).map_err(|e|rusqlite::Error::FromSqlConversionFailure(12,rusqlite::types::Type::Text,Box::new(e)))?;
                 let group:String=r.get(13)?;
-                Ok(CatalogItem{id:r.get(0)?,path:r.get(1)?,name:r.get(2)?,format:r.get(3)?,size:r.get(4)?,modified:r.get(5)?,rate:r.get(6)?,channels:r.get(7)?,duration:r.get(8)?,status:r.get(9)?,error:r.get(10)?,favorite:r.get(11)?,favorite_group:if group.is_empty(){None}else{Some(group)},tags})
+                Ok(CatalogItem{id:r.get(0)?,path:r.get(1)?,name:r.get(2)?,format:r.get(3)?,size:r.get(4)?,modified:r.get(5)?,rate:r.get(6)?,channels:r.get(7)?,duration:r.get(8)?,status:r.get(9)?,error:r.get(10)?,favorite:r.get(11)?,favorite_group:if group.is_empty(){None}else{Some(group)},tags,bpm:r.get(14)?,musical_key:r.get(15)?,bpm_confidence:r.get(16)?,key_confidence:r.get(17)?,key_alt:r.get(18)?})
             }).optional().map_err(err)?;if let Some(item)=item{items.push(item);}
         }Ok(items)
     }).await.map_err(err)?
@@ -785,11 +803,11 @@ pub async fn catalog_list(state:tauri::State<'_,CatalogState>,offset:usize,limit
 fn recent_items(db:&Path,limit:usize)->Result<Vec<CatalogItem>,String>{
     let limit=limit.clamp(1,200);
     let conn=connection(db)?;
-    let mut stmt=conn.prepare("SELECT a.id,a.path,a.name,a.format,a.size,a.modified,a.rate,a.channels,a.duration,a.status,a.error,COALESCE(u.favorite,0),COALESCE(u.tags,'[]'),COALESCE(u.favorite_group,'') FROM assets a LEFT JOIN user_metadata u ON a.id=u.asset_id ORDER BY a.rowid DESC LIMIT ?1").map_err(err)?;
+    let mut stmt=conn.prepare("SELECT a.id,a.path,a.name,a.format,a.size,a.modified,a.rate,a.channels,a.duration,a.status,a.error,COALESCE(u.favorite,0),COALESCE(u.tags,'[]'),COALESCE(u.favorite_group,''),a.bpm,a.musical_key,a.bpm_confidence,a.key_confidence,a.key_alt FROM assets a LEFT JOIN user_metadata u ON a.id=u.asset_id ORDER BY a.rowid DESC LIMIT ?1").map_err(err)?;
     let rows=stmt.query_map([limit as i64],|r|{
         let tags:String=r.get(12)?;let tags=serde_json::from_str(&tags).map_err(|e|rusqlite::Error::FromSqlConversionFailure(12,rusqlite::types::Type::Text,Box::new(e)))?;
         let group:String=r.get(13)?;
-        Ok(CatalogItem{id:r.get(0)?,path:r.get(1)?,name:r.get(2)?,format:r.get(3)?,size:r.get(4)?,modified:r.get(5)?,rate:r.get(6)?,channels:r.get(7)?,duration:r.get(8)?,status:r.get(9)?,error:r.get(10)?,favorite:r.get(11)?,favorite_group:if group.is_empty(){None}else{Some(group)},tags})
+        Ok(CatalogItem{id:r.get(0)?,path:r.get(1)?,name:r.get(2)?,format:r.get(3)?,size:r.get(4)?,modified:r.get(5)?,rate:r.get(6)?,channels:r.get(7)?,duration:r.get(8)?,status:r.get(9)?,error:r.get(10)?,favorite:r.get(11)?,favorite_group:if group.is_empty(){None}else{Some(group)},tags,bpm:r.get(14)?,musical_key:r.get(15)?,bpm_confidence:r.get(16)?,key_confidence:r.get(17)?,key_alt:r.get(18)?})
     }).map_err(err)?;
     let mut items=Vec::new();
     for row in rows{items.push(row.map_err(err)?);}

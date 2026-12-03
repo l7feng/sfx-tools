@@ -4,6 +4,7 @@ import {invoke,isTauri} from '@tauri-apps/api/core';
 import {getCurrentWebview} from '@tauri-apps/api/webview';
 import {formatBytes,jobLabels,resumable,displayPath} from './catalog-client';
 import type {CatalogAsset,CatalogPage,ImportJob,FolderNode} from './catalog-client';
+import {keyLabel} from './catalog-client';
 import {FolderTree} from './folder-tree';
 import {NativePlayer} from './native-player';
 import {AssetDetail} from './asset-detail';
@@ -149,7 +150,7 @@ function Catalog(){
    const before=seen[job.id];seen[job.id]=job.status;
    if(!before||before===job.status)continue;
    const place=displayPath(job.root);
-   if(job.status==='completed')notify('success','导入完成',`新增 ${job.added} · 更新 ${job.updated}${job.removed?` · 清理 ${job.removed}`:''} · ${place}`);
+   if(job.status==='completed')notify('success','导入完成',`新增 ${job.added} · 更新 ${job.updated}${job.removed?` · 清理 ${job.removed}`:''}${job.library==='music'?' · BPM/调性分析中':''} · ${place}`);
    else if(['completed_with_errors','failed','interrupted'].includes(job.status))notify('error','导入未完成',`${job.failed} 项失败 · ${place}`);
    else if(job.status==='cancelled')notify('warning','导入已取消',place);
   }
@@ -245,8 +246,20 @@ function Catalog(){
     return <span className="cell-tags">{values.slice(0,2).map(value=><span key={value} className="cell-tag" title={value}>{value}</span>)}{values.length>2&&<span className="cell-tag-more" title={values.slice(2).join('、')}>+{values.length-2}</span>}</span>;
    }
    case 'duration':return asset.duration==null?'未知':timeLabel(asset.duration);
-   case 'bpm':return tagValue(asset.tags,'BPM');
-   case 'key':return tagValue(asset.tags,'调性');
+   case 'bpm':{
+    const manual=tagValue(asset.tags,'BPM');
+    if(manual!=='—')return manual;
+    if(asset.bpm==null)return <span className="cell-empty">—</span>;
+    const low=(asset.bpmConfidence??1)<0.45;
+    return <span title={`算法估算 ${asset.bpm.toFixed(1)} BPM · 置信度 ${(asset.bpmConfidence??0).toFixed(2)}${low?' · 低置信，建议人工复核':''}`}>{low?'≈':''}{asset.bpm.toFixed(1)}</span>;
+   }
+   case 'key':{
+    const manual=tagValue(asset.tags,'调性');
+    if(manual!=='—')return manual;
+    if(!asset.musicalKey)return <span className="cell-empty">—</span>;
+    const low=(asset.keyConfidence??1)<0.05;
+    return <span title={`算法估算 ${keyLabel(asset.musicalKey)}${asset.keyAlt?` · 次优 ${keyLabel(asset.keyAlt)}`:''} · 置信度 ${(asset.keyConfidence??0).toFixed(3)}${low?' · 低置信，建议人工复核':''}`}>{keyLabel(asset.musicalKey)}{low&&<i className="cell-approx">?</i>}</span>;
+   }
    case 'channels':return channelLabel(asset.channels);
    case 'rate':return asset.rate?`${asset.rate/1000} kHz`:'—';
    case 'format':return <span className="format-badge">{asset.format}</span>;

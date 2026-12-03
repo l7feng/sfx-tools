@@ -1,6 +1,6 @@
 import React,{useEffect,useState} from 'react';
 import {invoke} from '@tauri-apps/api/core';
-import {formatBytes,displayPath,type CatalogAsset} from './catalog-client';
+import {formatBytes,displayPath,keyLabel,type CatalogAsset} from './catalog-client';
 import {BwfMetadataPanel,useBwfMeta} from './bwf-metadata';
 import {timeLabel} from './demo-data';
 import './asset-detail.css';
@@ -157,7 +157,10 @@ export function AssetDetail({asset,library='sound',groups=[],onChanged,onCollaps
    {editingMusic?<div className="detail-music-editor">
      {MUSIC_FIELDS.map(field=><label key={field.key}><span>{field.label}</span><input value={musicDraft[field.key]??''} maxLength={40} placeholder="未标注" disabled={busy} onChange={event=>setMusicDraft(old=>({...old,[field.key]:event.target.value}))}/></label>)}
      <div className="detail-tag-actions"><button disabled={busy} onClick={()=>void saveMusic()}>{busy?'保存中…':'保存音乐信息'}</button><small>写为本机标签，原音频不改写。</small></div>
-    </div>:<dl className="detail-rows">{MUSIC_FIELDS.map(field=><Row key={field.key} label={field.label} value={musicFieldValue(asset.tags,field)||'—'}/>)}</dl>}
+    </div>:<dl className="detail-rows">{MUSIC_FIELDS.map(field=><Row key={field.key} label={field.label} value={musicFieldValue(asset.tags,field)||'—'}/>)}
+     {!musicFieldValue(asset.tags,MUSIC_FIELDS[2])&&asset.bpm!=null&&<Row label="BPM（算法）" value={`${asset.bpm.toFixed(1)} · 置信 ${(asset.bpmConfidence??0).toFixed(2)}`}/>}
+     {!musicFieldValue(asset.tags,MUSIC_FIELDS[3])&&asset.musicalKey&&<Row label="调性（算法）" value={`${keyLabel(asset.musicalKey)} · 置信 ${(asset.keyConfidence??0).toFixed(3)}${asset.keyAlt?` · 次优 ${keyLabel(asset.keyAlt)}`:''}`}/>}
+    </dl>}
   </Group>}
 
   <Group id="meta" title="内嵌元数据" open={open.meta} onToggle={toggle} action={open.meta?<span className="detail-meta-state">{embedded}</span>:<button className="detail-edit" onClick={()=>toggle('meta')}>查看</button>}>

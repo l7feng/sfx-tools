@@ -26,6 +26,7 @@ mod bwf_metadata;
 mod multilingual;
 mod settings_ops;
 mod crash_log;
+mod bpm_key;
 mod plugins;
 use tauri::Manager;
 
@@ -131,6 +132,9 @@ fn main() {
             catalog::catalog_prepare_fingerprint,
             catalog::catalog_relocate,
             catalog::catalog_merge_assets,
+            bpm_key::analysis_start,
+            bpm_key::analysis_status,
+            bpm_key::analysis_cancel,
             desktop::catalog_reveal,
             desktop::catalog_copy_paths,
             desktop::open_external,
