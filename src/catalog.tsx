@@ -76,7 +76,7 @@ function Catalog(){
  const [searchScope,setSearchScope]=useState<SearchScope>('global'),[tag,setTag]=useState<string|null>(null),[historyOnly,setHistoryOnly]=useState(false),[playlistId,setPlaylistId]=useState<string|null>(null);
  /** 标签索引页（0.1.34）：true 时主区铺标签网格，点标签才切回列表视图。 */
  const [tagIndex,setTagIndex]=useState(false);
- const [settingsOpen,setSettingsOpen]=useState(false),[managerOpen,setManagerOpen]=useState(()=>new URLSearchParams(location.search).has('manager')),[extSetupOpen,setExtSetupOpen]=useState(()=>new URLSearchParams(location.search).has('extsetup')),[accountOpen,setAccountOpen]=useState(false),[activeTool,setActiveTool]=useState<ToolPage|null>(null);
+ const [settingsOpen,setSettingsOpen]=useState(false),[managerOpen,setManagerOpen]=useState(()=>new URLSearchParams(location.search).has('manager')),[extSetupOpen,setExtSetupOpen]=useState(()=>new URLSearchParams(location.search).has('extsetup')),[accountOpen,setAccountOpen]=useState(()=>new URLSearchParams(location.search).has('account')),[activeTool,setActiveTool]=useState<ToolPage|null>(null);
  // 首次启动（含新机器）把三个外部程序一次配好；配过就不再打扰，跳过的下次还能补。
  useEffect(()=>{if(!native||extSetupDone())return;setExtSetupOpen(true);},[native]);
  /** 插件工作区窗口（0.1.35）：入口在顶栏「音乐库」右侧，激活可插拔模块后在这里真正干活。 */
