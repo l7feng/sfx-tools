@@ -304,12 +304,6 @@ function Catalog(){
      ?<SidebarIconRail items={railItems} extra={railExtra} onExpand={()=>toggle('leftCollapsed')} floating={floating} toggleDock={toggleDock}/>
      :<>
       <aside className="sidebar">
-       <div className="panel-heading" title="按住标题栏拖动侧栏；双击可停靠 / 浮动">
-        <span>{pageNames[library]}</span>
-        <div className="panel-heading-actions">
-         <button onClick={toggleDock} title={floating?'停靠到左侧':'浮动为独立窗口'} aria-label={floating?'停靠到左侧':'浮动为独立窗口'}>{floating?'⇤':'⤢'}</button>
-        </div>
-       </div>
        <nav className="sidebar-shortcuts is-compact" aria-label="素材导航">
         <button className={favoritesOnly?'active':''} aria-current={favoritesOnly?'page':undefined} title={`收藏 · ${overview.favorite_count}条`} aria-label={`打开收藏页，${overview.favorite_count}条`} onClick={showFavorites}><NavGlyph id="favorites"/></button>
         <button className={historyOnly?'active':''} aria-current={historyOnly?'page':undefined} title={`试听历史 · ${overview.history_count}条`} aria-label={`打开试听历史页，${overview.history_count}条`} onClick={showHistory}><NavGlyph id="history"/></button>
