@@ -1,8 +1,8 @@
 # SFX Tools（音效与音乐素材工作台）
 
-当前同步 0.1.27 开发源码，仅用于私有开发。可运行版本入口（成品区）：`D:/Ai-Files/Tools/Exe/07-音效管理软件/sfx-tools-v0.1.27/SFX Tools.exe`（release/no-bundle，非安装包，0.1.27／18,495,488 字节）；开发调试可用 `src-tauri/target/debug/sfx-tools.exe`。源码构建及验证入口见下文。首次 Git 提交从本次源码快照开始，不包含本机素材库、账号数据及构建缓存。
+当前同步 0.1.58 开发源码（版本以 package.json / Cargo.toml / tauri.conf.json 三处为准），仅用于私有开发。成品区入口：`D:/Ai-Files/Tools/Exe/07-SFX Tools（音效管理）/sfx-tools-v0.1.58/SFX Tools.exe`（release/no-bundle，非安装包，19,270,656 字节）。源码构建与验证入口见下文；2026-12-06 已建立本地 Git 基线，构建缓存、模型与用户数据不入库。
 
-音效管理软件独立重写，开发代号。当前推进二三期功能及0.1.5底部工具/完整波形，实际验证与当前状态以知识库Documentation为准；下文旧阶段内容保留为历史记录。
+音效管理软件独立重写，开发代号。当前版本已含插件工作区（AAF／PT 叠层／PT Bouncer）、Audio Dedup 接入、BPM／调性分析与账号窗口；实际验证与当前状态以知识库Documentation为准，下文旧阶段内容保留为历史记录。
 
 计划与唯一进度：D:/1-个人知识库_Vault/5-领域-A/06-软件制作/54-音效管理软件/02-音效管理软件重写/Documentation.md。
 
@@ -16,17 +16,13 @@
 
 ## Rust就绪前的验证
 
-- `powershell -ExecutionPolicy Bypass -File ./generate-fixtures.ps1`：生成缺失合成样本，核验已有样本，不覆盖；包含四种格式和5秒长WAV。
+- `powershell -ExecutionPolicy Bypass -File ./tools/generate-fixtures.ps1`：生成缺失合成样本，核验已有样本，不覆盖；包含四种格式和5秒长WAV。
 - `node --experimental-strip-types --test tests/probe-session.test.mjs`：运行前端状态与防重入测试，使用模拟IPC，不代表真实Rust或声卡结果。
 - `npm run build`：检查TypeScript并构建验证窗口。
 
 原生测试使用`verify.ps1 -Action test`。脚本通过进程级RUSTUP_TOOLCHAIN复用实际安装的stable，但必须严格匹配1.99.1及MSVC host；不匹配即停止，且禁用自动安装。项目rust-toolchain.toml保留预期版本，不宣称其他机器已配置。
 
-真实验收步骤见知识库项目`05-S1.0真实验收矩阵.md`；唯一当前进度仍是Documentation.md。库外`build/s1-validation/`保留本阶段具体检查证据。
-
-## 查看Rust实时下载进度
-
-双击本目录`查看Rust下载进度.cmd`即可，每秒显示百分比、下载大小和速度，按Ctrl+C退出。主脚本为`watch-rust-download.ps1`，只读观察本项目Rust 1.99.1下载缓存，不启动或停止安装；关闭窗口不影响安装。下载100%后仍区分解压与编译器可运行检查。
+真实验收步骤与唯一当前进度均以知识库项目`Documentation.md`为准；库外验收证据已随 2026-12-06 清理删除，需要时重跑测试生成。
 
 ## S1.1界面样稿
 
@@ -39,7 +35,7 @@
 
 启动 `src-tauri/target/debug/sound-workbench.exe`。原生主入口提供SQLite目录与后台扫描；浏览器默认仍显示演示样稿。`?catalog`是目录页，`?demo`是样稿，`?probe`保留技术探针。SQLite内嵌编译，无需另装服务。
 
-添加素材库：粘贴绝对文件夹路径，检查目录后启动。目录分页100条，筛选仅当前页。任务面板支持取消、继续与重新扫描；重扫收尾会清掉确认已消失的素材与死目录（0.1.55）；不修改源音频、不跟随目录联接。数据库由Tauri app_local_data_dir提供，应用标识local.soundworkbench.desktop，首次启动创建catalog.sqlite；同库只允许一个进程。元数据未知时长按未知显示，播放器本阶段未接入。
+添加素材库：粘贴绝对文件夹路径，检查目录后启动。目录分页100条，筛选仅当前页。任务面板支持取消、继续与重新扫描；重扫收尾会清掉确认已消失的素材与死目录（0.1.55）；不修改源音频、不跟随目录联接。数据库由Tauri app_local_data_dir提供，应用标识local.sfxtools.desktop，首次启动创建catalog.sqlite；同库只允许一个进程。元数据未知时长按未知显示，播放器本阶段未接入。
 
 12项前端逻辑测试与16个Rust用例分别通过；原生调试构建通过。测试证据build/s1.2-validation。万条测试为46字节合成WAV，不代表真实库吞吐。新版窗口及IPC仍待用户手动验收，知识库08提供步骤。
 ## 导入体验增强
@@ -96,7 +92,7 @@
 
 底部播放器可切换峰值、峰值+RMS、频谱、频谱+波形、按频率着色。频谱使用最多256个真实时间窗、64个对数频带的概览，可能漏掉窗间短瞬态；不是密集频谱编辑器。声学索引最多读取前30秒/200万帧，不等于音频语义理解。音频-文本模型推理、模型下载队列、AAF/OMF解析和插件宿主尚未实现；界面明确区分不可用能力。
 
-账号/双设备/模拟订单与退款、签名离线凭证仅为本地开发框架，服务须手动启动，流程见[本地开发说明](tools/license-dev-service.md)。不真实收费，基础素材读取与导出不锁定。中文语义评测脚手架evaluate-audio-retrieval.py尚待真实标注/模型结果，未运行时不填命中率。
+账号/双设备/模拟订单与退款、签名离线凭证仅为本地开发框架，服务须手动启动，流程见[本地开发说明](tools/license-dev-service.md)。不真实收费，基础素材读取与导出不锁定。中文语义评测脚手架`tools/evaluate-audio-retrieval.py`尚待真实标注/模型结果，未运行时不填命中率。
 
 本批验证：39项前端、16项Python、117项Rust通过；单独真实FFmpeg转换测试通过，默认忽略的其余4项真实环境测试仍未执行。GUI/听审、PT实际写入、真实万条/十万条与正式发布后置。只更新debug EXE，不生成安装包；verify.ps1构建前按已授权范围核对路径并结束本工程进程。
 
@@ -159,7 +155,7 @@
 
 - 更名范围到文件名：`productName` → `SFX Tools`，Cargo 包名与 npm 包名 → `sfx-tools`，产物由 `sound-workbench.exe` 变为 **`sfx-tools.exe`**；窗口标题、侧栏品牌（`SFX TOOLS`）、关于页、`document.title`、`index.html` 标题、单实例窗口匹配串、`verify.ps1` 的结束进程路径同步更新。桌面快捷方式已重建为 `SFX Tools.lnk` 指向新 exe，旧的 `Sound Workbench.lnk` 已移入回收站。
 - EXE 版本资源补齐（来源：`tauri.conf.json` 的 `bundle.publisher` / `bundle.copyright` + `productName`）：`ProductName=SFX Tools`、`FileDescription=SFX Tools`、`CompanyName=SFX Tools`、`LegalCopyright=© 2026 SFX Tools`、`FileVersion/ProductVersion=0.1.13`。此前 CompanyName 取自 identifier 第二段（soundworkbench）、版权为空。
-- 数据目录与目录库**刻意保持不变**：identifier 仍为 `local.soundworkbench.desktop`，`%LOCALAPPDATA%` 下的目录库、向量索引、模型登记不受更名影响，避免既有素材索引丢失。
+- 数据目录与目录库**刻意保持不变**：当时 identifier 仍为 `local.soundworkbench.desktop`（当前已改为 `local.sfxtools.desktop`），`%LOCALAPPDATA%` 下的目录库、向量索引、模型登记不受更名影响，避免既有素材索引丢失。
 - 波形：0.1.11 的修复保持原样（`player.rs` 用 `Mutex<()>` 在 `spawn_blocking` 内排队、`waveform-data.ts` 队列 64 + `withWaveformRetry` 仅对瞬时竞争退避），本轮未改波形代码；Rust 152 项与前端波形 9 项测试通过。真实 GUI 表现待人类手测。
 - 验证：Rust 152 通过 / 6 忽略 / 0 失败（既有偶发超时本轮通过）；前端 tsc + Vite 通过；EXE ProductVersion 0.1.13，24943616 字节，写入时间 2026/11/05 15:51:18；未生成安装包。
 
@@ -286,5 +282,6 @@
 - 保留全部功能：GitHub／Google 入口、邮箱登录与注册、手机号本机记录、设备与授权、刷新授权、解绑本机（占位）、开发服务面板。
 - 手机号绑定仍是本机记录（短信通道未接入），只在展开区里说明一次，不再占正页。
 - 邮箱表单里的「当前为本地开发账号：……不代表邮箱所有权已验证」整段与「先配置本地开发服务与公钥后才可注册、登录」换成一行「本地账号服务未连接，注册与登录暂不可用」；「本地开发账号」字样统一改为「本地账号」。
+
 
 

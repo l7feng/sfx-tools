@@ -1,9 +1,10 @@
 # 变更记录
 
-> 2026-11-09 建立。按时间倒序记录提交；版本号以 `package.json`（与 `src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json` 同步）为准，标签以 `git tag` 为准。建立前的逐版说明未单独保留，回溯以 `git log` 为唯一来源。0.1.21–0.1.27 曾长期只出 EXE、在工作区累积，已于 2026-11-10 分三批提交并推送；逐版内容见 `HANDOVER.md` 与知识库 `Documentation.md`。
+> 2026-11-09 建立。按时间倒序记录提交；版本号以 `package.json`（与 `src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json` 同步）为准，标签以 `git tag` 为准。建立前的逐版说明未单独保留，回溯以本文件为唯一来源。0.1.21–0.1.27 曾长期只出 EXE、在工作区累积，已于 2026-11-10 分三批提交并推送；逐版内容见 `HANDOVER.md` 与知识库 `Documentation.md`。**2026-12-06 迁移后的目录不带 `.git`，旧提交历史未随目录保留；本日重新初始化，`git log` 仅覆盖 2026-12-06 之后。**
 
 | 日期 | 提交 | 说明 |
 | --- | --- | --- |
+| 2026-12-06 | `-` | 仓库基线整理（无功能改动）：删除 `src-tauri/target`（约 1.65GB）、6 个验收目录、14 个 `.bak` 与 3 份交接稿（备份在 `D:\My-Temporary\_scratch\sfx-tools-cleanup-20261206`）；`generate-fixtures.ps1`、`backup-catalog.py`、`evaluate-audio-retrieval.py`、`requirements-ai.txt` 归位 `tools/`，同步改 `tests/audio_evaluation_test.py` 与 README 引用；删除 Rust 下载监视两件套与 `download-ai-model.ps1`；README 版本、成品区路径、identifier 更新到 0.1.58；建立首个 Git 提交。版本仍为 0.1.58。 |
 | 0.1.58 | 2026-12-04 | 账号窗口改版（参考 Google／OpenAI 账号页）：1000×806 的双栏、三步进度条、四块统计卡、权限说明清单全部撤掉，收成 620px 单列——顶部身份块（头像／名称／邮箱／退出），下面三行状态（登录方式、手机号、设备／2），登录表单只在未登录时出现，手机号绑定与设备列表点开才展开，本地开发服务收到页脚一行。功能一项不少：GitHub／Google 入口、邮箱登录注册、手机号本机记录、设备与授权、刷新授权、解绑本机占位、开发服务面板都还在。删掉的是开发期文案：OAuth 需要 Client ID／Secret 的实现说明、四步授权说明、四类拦截点清单、三步向导。 邮箱表单里「当前为本地开发账号…不代表邮箱所有权已验证」整段与「先配置本地开发服务与公钥后才可注册、登录」压成一行「本地账号服务未连接，注册与登录暂不可用」。 |
 | 0.1.57 | 2026-12-04 | 侧栏瘦身与字标重绘。①删掉侧栏「音乐库／音效库」标题行（连同浮动/停靠按钮），纵向省出 32px，顶部只留 8px 呼吸；停靠与浮动改为直接拖拽——左缘 6px 竖条拖动即浮动并跟随移动，双击在停靠/浮动间切换，拖回窗口左侧自动吸附，键盘 Enter/空格仍可切换，功能一项没少。②顶部英文字标由 299×200 的模糊图换成 1200×800 重绘版：同一版式（SFX＋五根圆头渐变波形＋TOOLS 满宽），透明底、近白色，26px 显示高度下边缘锐利。版本号 package.json／Cargo.toml／Cargo.lock／tauri.conf.json 同步到 0.1.57。 |
 | 0.1.56 | 2026-12-03 | 音乐库导入即估 BPM／调性。内核取自 `bpm-key-tools` 的 DSP 分支（自写 FFT + 自相关，无第三方算法/模型依赖），落到新模块 `bpm_key.rs`；扫描收尾对音乐库自动排队，只处理 `analyzed_at` 为空的素材，不阻塞导入完成提示。`assets` 补 `bpm / musical_key / bpm_confidence / key_confidence / key_alt / analyzed_at` 六列，旧库 ALTER 补列，NULL＝未分析。展示层人工标签优先：BPM 置信 <0.45 显示「≈」，调性置信 <0.05 加「?」，悬停与详情面板给置信度、次优调性与「建议人工复核」。库维护页可一键补齐历史、看进度、取消。真实素材 16 条（release）实测：单条 23–115 ms，BPM 出值 3 条、其余按 undetermined 拒答，调性 16 条都有候选但置信仅 0.001–0.022（算法已知短板，一律按候选处理）。新增 8 个单测（内核 6 + worker 2），全套 231 通过 / 0 失败 / 6 忽略。 |

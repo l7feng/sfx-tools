@@ -2,7 +2,7 @@
 $ErrorActionPreference = 'Stop'
 $ffmpeg = (Get-Command ffmpeg -ErrorAction Stop).Source
 $ffprobe = (Get-Command ffprobe -ErrorAction Stop).Source
-$sampleRoot = Join-Path $PSScriptRoot 'build/s1-samples'
+$sampleRoot = Join-Path $PSScriptRoot '../build/s1-samples'
 $cases = @(
     @{ Name='pcm-44100.wav'; Codec='pcm_s16le'; Encoder='pcm_s16le'; Rate=44100; Duration='0.5'; Min=0.49; Max=0.51; Format='wav' },
     @{ Name='pcm-48000.aiff'; Codec='pcm_s16be'; Encoder='pcm_s16be'; Rate=48000; Duration='0.5'; Min=0.49; Max=0.51; Format='aiff' },
