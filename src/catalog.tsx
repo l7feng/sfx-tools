@@ -204,14 +204,23 @@ function Catalog(){
   if(event.altKey&&event.key==='Enter'&&selected){event.preventDefault();void action(async()=>{await invoke('catalog_reveal',{id:selected.id});});return;}
   if(['ArrowUp','ArrowDown','Home','End'].includes(event.key)&&rows.length){event.preventDefault();const current=rows.findIndex(item=>item.id===selected?.id);const next=event.key==='Home'?0:event.key==='End'?rows.length-1:Math.max(0,Math.min(rows.length-1,current+(event.key==='ArrowDown'?1:-1)));choose(rows[next],event);list.current?.focus();requestAnimationFrame(()=>document.getElementById(`asset-${rows[next].id}`)?.scrollIntoView({block:'nearest'}));}
  };
- const dragOutLock=useRef(false),dragOrigin=useRef<{id:string;x:number;y:number;pointer:number}|null>(null);
+ const dragOutLock=useRef(false),dragOrigin=useRef<{id:string;x:number;y:number;pointer:number;ids:string[]}|null>(null);
  /** 拖出进行中与其后短暂宽限期内，窗口内的拖入事件视为「拖回取消」，不触发导入。 */
  const dragOutActive=useRef(false),dragOutGraceUntil=useRef(0);
+ /** 拖出结束后系统还会补一次 click；不吞掉它，多选会在拖完立刻塌成单选，第二次拖出就只剩一条。 */
+ const skipClickUntil=useRef(0);
  const dragMove=(event:React.PointerEvent<HTMLTableRowElement>,asset:CatalogAsset)=>{
   const origin=dragOrigin.current;if(!(event.buttons&1)){dragOrigin.current=null;return;}
   if(!origin||origin.id!==asset.id||origin.pointer!==event.pointerId||Math.hypot(event.clientX-origin.x,event.clientY-origin.y)<6)return;
-  dragOrigin.current=null;event.preventDefault();if(!native||dragOutLock.current)return;dragOutLock.current=true;dragOutActive.current=true;document.body.classList.add('is-drag-out');setSelected(asset);setError('');
-  const ids=selection.includes(asset.id)?selection:[asset.id];
+  dragOrigin.current=null;event.preventDefault();if(!native||dragOutLock.current)return;
+  // 多选拖出（2026-12-10）：取按下鼠标那一刻的快照整组拖出，只带状态可用的素材。
+  // 以前只要组里有一条不可用，整次拖出就被后端判错，看上去就是「两条一起拖不动」。
+  const picked=origin.ids.filter(id=>rows.some(item=>item.id===id&&item.status==='ready'));
+  const skipped=origin.ids.length-picked.length;
+  if(!picked.length){setStatus('所选素材当前都不可用，未拖出。');setError('所选素材都不可用：请先重新扫描或定位后再拖出。');return;}
+  dragOutLock.current=true;dragOutActive.current=true;document.body.classList.add('is-drag-out');setSelected(asset);setError('');
+  const ids=picked;
+  const note=(message:string)=>skipped?`${message} · 另有 ${skipped} 条不可用未拖出`:message;
   // 图片#2：拖到 DAW 前停止本软件试听，避免与宿主同时占用输出设备。
   if(preferences.stopOnDragToDaw)void invoke('player_control',{action:'stop',value:null}).catch(()=>{});
   // 音频工具激活态（0.1.34）：命中的素材已生成对应处理文件时，拖出的是处理后的 WAV；
@@ -219,13 +228,13 @@ function Catalog(){
   const armed=getArmed();
   const armedHit=armed&&armed.jobId&&armed.assetId===asset.id&&ids.length===1?armed:null;
   if(armedHit){
-   void invoke<string>('catalog_drag_processed',{jobId:armedHit.jobId,index:0}).then(message=>{if(alive.current)setStatus(`${armedLabels[armedHit.op]}结果 · ${message}`);}).catch(()=>{
+   void invoke<string>('catalog_drag_processed',{jobId:armedHit.jobId,index:0}).then(message=>{if(alive.current)setStatus(note(`${armedLabels[armedHit.op]}结果 · ${message}`));}).catch(()=>{
     if(alive.current)setStatus(`${armedLabels[armedHit.op]}结果未就绪，本次拖出为原文件`);
-    void invoke<string>('catalog_drag_many',{ids}).then(message=>{if(alive.current)setStatus(message);}).catch(e=>{if(alive.current)setError(String(e));});
-   }).finally(()=>{document.body.classList.remove('is-drag-out');dragOutLock.current=false;dragOutGraceUntil.current=Date.now()+1500;dragOutActive.current=false;});
+    void invoke<string>('catalog_drag_many',{ids}).then(message=>{if(alive.current)setStatus(note(message));}).catch(e=>{if(alive.current)setError(String(e));});
+   }).finally(()=>{document.body.classList.remove('is-drag-out');dragOutLock.current=false;dragOutGraceUntil.current=Date.now()+1500;dragOutActive.current=false;skipClickUntil.current=Date.now()+250;});
    return;
   }
-  void invoke<string>('catalog_drag_many',{ids}).then(message=>{if(alive.current)setStatus(message);}).catch(e=>{if(alive.current)setError(String(e));}).finally(()=>{document.body.classList.remove('is-drag-out');dragOutLock.current=false;dragOutGraceUntil.current=Date.now()+1500;dragOutActive.current=false;});
+  void invoke<string>('catalog_drag_many',{ids}).then(message=>{if(alive.current)setStatus(note(message));}).catch(e=>{if(alive.current)setError(String(e));}).finally(()=>{document.body.classList.remove('is-drag-out');dragOutLock.current=false;dragOutGraceUntil.current=Date.now()+1500;dragOutActive.current=false;skipClickUntil.current=Date.now()+250;});
  };
  const sortState=safeSort(sort);
  /** 单元格内容：所有列都走同一入口，列设置里勾选/隐藏/排序后立即生效。 */
@@ -335,7 +344,7 @@ function Catalog(){
          </th>;
         })}</tr>
        </thead>
-       <tbody>{rows.map((asset,rowIndex)=><tr id={`asset-${asset.id}`} key={asset.id} className={native&&asset.status==='ready'?'is-draggable':undefined} onContextMenu={event=>contextAssets(asset,event)} draggable={false} onDragStart={event=>event.preventDefault()} onPointerDown={event=>{if(native&&event.isPrimary&&event.button===0)dragOrigin.current={id:asset.id,x:event.clientX,y:event.clientY,pointer:event.pointerId};}} onPointerMove={event=>dragMove(event,asset)} onPointerUp={()=>{dragOrigin.current=null;document.body.classList.remove('is-drag-out');}} onPointerCancel={()=>{dragOrigin.current=null;document.body.classList.remove('is-drag-out');}} onPointerLeave={()=>{dragOrigin.current=null;}} aria-selected={selection.includes(asset.id)} onClick={event=>choose(asset,event)}>{shownColumns.map(column=><td key={column.id} className={column.id==='wave'?'waveform-cell':['duration','rate','bpm','channels','index'].includes(column.id)?'mono':['favorite','playlist'].includes(column.id)?'is-narrow':''}>{renderCell(column.id,asset,rowIndex)}</td>)}</tr>)}</tbody>
+       <tbody>{rows.map((asset,rowIndex)=><tr id={`asset-${asset.id}`} key={asset.id} className={native&&asset.status==='ready'?'is-draggable':undefined} onContextMenu={event=>contextAssets(asset,event)} draggable={false} onDragStart={event=>event.preventDefault()} onPointerDown={event=>{if(native&&event.isPrimary&&event.button===0){const ids=selection.includes(asset.id)&&selection.length>1?selection:[asset.id];dragOrigin.current={id:asset.id,x:event.clientX,y:event.clientY,pointer:event.pointerId,ids};}}} onPointerMove={event=>dragMove(event,asset)} onPointerUp={()=>{dragOrigin.current=null;document.body.classList.remove('is-drag-out');}} onPointerCancel={()=>{dragOrigin.current=null;document.body.classList.remove('is-drag-out');}} onPointerLeave={()=>{dragOrigin.current=null;}} aria-selected={selection.includes(asset.id)} onClick={event=>{if(Date.now()<skipClickUntil.current)return;choose(asset,event);}}>{shownColumns.map(column=><td key={column.id} className={column.id==='wave'?'waveform-cell':['duration','rate','bpm','channels','index'].includes(column.id)?'mono':['favorite','playlist'].includes(column.id)?'is-narrow':''}>{renderCell(column.id,asset,rowIndex)}</td>)}</tr>)}</tbody>
       </table>{!rows.length&&<div className="empty-state"><h2>{pageLoading?'正在读取素材…':query||format!=='全部格式'||favoritesOnly||tag||historyOnly||playlistId||extraTags.length||duration.min!==null||duration.max!==null?'没有匹配素材':`添加你的${library==='music'?'音乐':'音效'}素材`}</h2><p>{favoritesOnly||tag||historyOnly||playlistId||extraTags.length||duration.min!==null||duration.max!==null?'当前筛选下没有素材，可切换视图或清除筛选。':library==='music'?'可添加音乐文件夹，或从音效库把已选素材加入音乐库。':'选择文件夹后，只读扫描WAV、AIFF、FLAC、MP3、M4A。'}</p><button disabled={!native||busy||running} onClick={openImport}>添加素材文件夹</button></div>}</div>
      <div className="list-footer"><span>{rows.length} 条可见 / 共 {page.total} 条</span><div className="pager"><button aria-label="上一页" disabled={offset===0||busy||pageLoading} onClick={()=>{setOffset(Math.max(0,offset-PAGE_SIZE));setSelected(null);}}>‹</button><span>{Math.floor(loadedOffset/PAGE_SIZE)+1} / {Math.max(1,Math.ceil(page.total/PAGE_SIZE))}</span><button aria-label="下一页" disabled={offset+PAGE_SIZE>=page.total||busy||pageLoading} onClick={()=>{setOffset(offset+PAGE_SIZE);setSelected(null);}}>›</button></div></div></>}
    </main>

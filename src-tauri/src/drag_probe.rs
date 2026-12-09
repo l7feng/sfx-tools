@@ -113,17 +113,35 @@ pub async fn catalog_drag_out(
     }
 }
 
-fn registered_paths(catalog:&crate::catalog::CatalogState,ids:Vec<String>)->Result<Vec<PathBuf>,String>{
+/// 多选拖出的取路径结果：能拖的都拖，不能拖的只记一条原因，不让一条坏素材拖垮整次拖出。
+struct DragBatch{paths:Vec<PathBuf>,skipped:usize,reason:String}
+
+fn registered_paths(catalog:&crate::catalog::CatalogState,ids:Vec<String>)->Result<DragBatch,String>{
     if ids.is_empty()||ids.len()>100{return Err("请一次拖出1至100条素材。".into());}
     let mut unique=std::collections::HashSet::new();
-    ids.into_iter().filter(|id|unique.insert(id.clone())).map(|id|catalog.resolve_asset(&id)).collect()
+    let mut paths=Vec::new();
+    let mut skipped=0usize;
+    let mut reason=String::new();
+    for id in ids.into_iter().filter(|id|unique.insert(id.clone())){
+        match catalog.resolve_asset(&id){
+            Ok(path)=>paths.push(path),
+            Err(error)=>{skipped+=1;if reason.is_empty(){reason=error;}}
+        }
+    }
+    if paths.is_empty(){return Err(reason);}
+    Ok(DragBatch{paths,skipped,reason})
 }
 
 #[tauri::command]
 pub async fn catalog_drag_many(app:tauri::AppHandle,window:tauri::Window,catalog:tauri::State<'_,crate::catalog::CatalogState>,ids:Vec<String>)->Result<String,String>{
     let catalog=catalog.inner().clone();
-    let paths=tauri::async_runtime::spawn_blocking(move||registered_paths(&catalog,ids)).await.map_err(|e|e.to_string())??;
-    #[cfg(windows)] {windows::start(app,window,paths).await}
+    let wanted=ids.len();
+    let batch=tauri::async_runtime::spawn_blocking(move||registered_paths(&catalog,ids)).await.map_err(|e|e.to_string())??;
+    let (paths,skipped,reason)=(batch.paths,batch.skipped,batch.reason);
+    #[cfg(windows)] {
+        let message=windows::start(app,window,paths).await?;
+        Ok(if skipped>0{format!("已拖出 {} 条（共选 {wanted} 条，{skipped} 条未能拖出：{reason}）。{message}",wanted-skipped)}else{message})
+    }
     #[cfg(not(windows))] {let _=(app,window,paths);Err("素材拖出目前仅支持Windows。".into())}
 }
 

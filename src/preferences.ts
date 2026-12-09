@@ -28,7 +28,7 @@ export type Preferences={
 };
 export const defaultPreferences:Preferences={
  startPage:'sound',volume:15,waveColor:'blue',rememberLayout:true,
- multilingualSearch:true,metadataSearch:true,simpleWaveform:true,
+ multilingualSearch:false,metadataSearch:false,simpleWaveform:true,
  auditionOnSelect:false,replaySameFromStart:true,stopOnDragToDaw:true,outputDevice:'default',
  treeDensity:'compact',
  pluginAafImport:false,pluginPtOverlay:false,pluginPtBouncer:false,
@@ -38,6 +38,7 @@ export const defaultPreferences:Preferences={
 export function safePreferences(raw:unknown):Preferences{
  const value=(typeof raw==='object'&&raw?raw:{}) as Partial<Preferences>;
  const on=(key:keyof Preferences)=>value[key]!==false;
+ const only=(key:keyof Preferences)=>value[key]===true;
  const off=(key:keyof Preferences)=>value[key]===true;
  return {
   // 0.1.30 起「音频工具」不再是顶级页面：旧存档里的 'tools' 一律回落到音效库。
@@ -45,8 +46,8 @@ export function safePreferences(raw:unknown):Preferences{
   volume:typeof value.volume==='number'&&Number.isFinite(value.volume)?Math.max(0,Math.min(100,value.volume)):15,
   waveColor:value.waveColor==='white'?'white':'blue',
   rememberLayout:on('rememberLayout'),
-  multilingualSearch:on('multilingualSearch'),
-  metadataSearch:on('metadataSearch'),
+  multilingualSearch:only('multilingualSearch'),
+  metadataSearch:only('metadataSearch'),
   simpleWaveform:on('simpleWaveform'),
   auditionOnSelect:off('auditionOnSelect'),
   replaySameFromStart:on('replaySameFromStart'),
@@ -59,8 +60,20 @@ export function safePreferences(raw:unknown):Preferences{
   filterTemplates:safeMusicFilterTemplates(value.filterTemplates)
  };
 }
+/** 2026-12-10：搜索默认值改为「跨语言」「含元数据」都关闭。旧存档里这两个键被写成了 true，
+ *  首次读到新开关标记时复位一次并写回；之后用户手动开启不会被覆盖。 */
+const SEARCH_DEFAULTS_KEY='sound-workbench-search-defaults-v2';
 export function usePreferences(){
- const [preferences,setPreferences]=useState<Preferences>(()=>{try{return safePreferences(JSON.parse(localStorage.getItem('sound-workbench-preferences-v1')??'{}'));}catch{return safePreferences(null);}});
+ const [preferences,setPreferences]=useState<Preferences>(()=>{
+  try{
+   const raw:unknown=JSON.parse(localStorage.getItem('sound-workbench-preferences-v1')??'{}');
+   const saved=safePreferences(raw);
+   if(localStorage.getItem(SEARCH_DEFAULTS_KEY)==='1')return saved;
+   const migrated={...saved,multilingualSearch:false,metadataSearch:false};
+   try{localStorage.setItem('sound-workbench-preferences-v1',JSON.stringify(migrated));localStorage.setItem(SEARCH_DEFAULTS_KEY,'1');}catch{/* 存储不可用时本次仍按新默认生效 */}
+   return migrated;
+  }catch{return safePreferences(null);}
+ });
  useEffect(()=>{try{localStorage.setItem('sound-workbench-preferences-v1',JSON.stringify(preferences));}catch{/* 配置存储不可用不阻断当前操作 */}},[preferences]);
  return {preferences,setPreferences};
 }
