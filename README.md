@@ -1,6 +1,6 @@
 # SFX Tools（音效与音乐素材工作台）
 
-当前同步 0.1.58 开发源码（版本以 package.json / Cargo.toml / tauri.conf.json 三处为准），仅用于私有开发。成品区入口：`D:/Ai-Files/Tools/Exe/07-SFX Tools（音效管理）/sfx-tools-v0.1.58/SFX Tools.exe`（release/no-bundle，非安装包，19,270,656 字节）。源码构建与验证入口见下文；2026-12-06 已建立本地 Git 基线，构建缓存、模型与用户数据不入库。
+当前同步 0.1.59 开发源码（版本以 package.json / Cargo.toml / tauri.conf.json 三处为准），仅用于私有开发。成品区入口：`D:/Ai-Files/Tools/Exe/07-SFX Tools（音效管理）/sfx-tools-v0.1.59/SFX Tools.exe`（release/no-bundle，非安装包，19,269,632 字节）。源码构建与验证入口见下文；2026-12-06 已建立本地 Git 基线，构建缓存、模型与用户数据不入库。
 
 音效管理软件独立重写，开发代号。当前版本已含插件工作区（AAF／PT 叠层／PT Bouncer）、Audio Dedup 接入、BPM／调性分析与账号窗口；实际验证与当前状态以知识库Documentation为准，下文旧阶段内容保留为历史记录。
 
