@@ -6,7 +6,9 @@ use sha2::{Digest,Sha256};
 use std::{fs::{self,File},io::Read,path::{Path,PathBuf},sync::{Arc,Mutex,atomic::{AtomicBool,AtomicUsize,Ordering}},time::{Duration,UNIX_EPOCH,Instant}};
 use uuid::Uuid;
 const MAX_POINTS:usize=8192;
-const CACHE_BYTES:u64=8*1024*1024;
+// 2026-12-15：完整波形缓存预算调大（128MB / 512 条），并遵守设置页「启用缓存」开关。
+const CACHE_BYTES:u64=128*1024*1024;
+const CACHE_ENTRIES:usize=512;
 const CACHE_RECORD:u64=256*1024;
 const VERSION:u32=2;
 fn err(e:impl std::fmt::Display)->String{e.to_string()}
@@ -39,11 +41,12 @@ impl FullWaveState{
    struct ActiveGuard(Arc<AtomicUsize>);impl Drop for ActiveGuard{fn drop(&mut self){self.0.fetch_sub(1,Ordering::AcqRel);}}
    let _active=ActiveGuard(state.active.clone());
    let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||{
-    let wave=match read_cache(&state.root,&source){Some(wave)=>wave,None=>{
+    let cache_on=crate::settings_ops::cache_enabled();
+    let wave=match if cache_on{read_cache(&state.root,&source)}else{None}{Some(wave)=>wave,None=>{
      let mut reader=PlaybackSource::open(&source.path)?;
      let wave=analyze(&mut reader,&cancel,|seconds,progress|{if let Ok(mut jobs)=state.jobs.lock(){if let Some(job)=jobs.iter_mut().find(|j|j.snapshot.job_id==token){job.snapshot.analyzed_seconds=seconds;job.snapshot.progress=progress;}}})?;
      if identity(&catalog,&id)?!=source{return Err("分析过程中素材已变化，请重新扫描。".into());}
-     write_cache(&state.root,&source,&wave);wave
+     if cache_on{write_cache(&state.root,&source,&wave);}wave
     }};
     if cancel.load(Ordering::Acquire){return Err("完整波形分析已取消。".into());}
     if identity(&catalog,&id)?!=source{return Err("素材在波形分析后发生变化，请重新扫描。".into());}Ok(wave)
@@ -110,7 +113,7 @@ fn write_cache(root:&Path,source:&Identity,wave:&Waveform){
  let temporary=root.join(format!("{}.partial",Uuid::new_v4()));
  {use std::io::Write;let Ok(mut file)=std::fs::OpenOptions::new().write(true).create_new(true).open(&temporary)else{return};let failed=file.write_all(&bytes).is_err();drop(file);if failed{let _=fs::remove_file(&temporary);return;}}if fs::hard_link(&temporary,&target).is_err(){let _=fs::remove_file(&temporary);return;}let _=fs::remove_file(temporary);
  let Ok(entries)=fs::read_dir(root)else{return};let mut records:Vec<_>=entries.flatten().filter_map(|entry|{let path=entry.path();let name=path.file_name()?.to_str()?;if name.len()!=69||!name.ends_with(".json")||!name.as_bytes()[..64].iter().all(|c|c.is_ascii_hexdigit()){return None;}let meta=fs::symlink_metadata(&path).ok()?;if !meta.is_file()||is_link(&meta){return None;}Some((meta.modified().ok(),path,meta.len()))}).collect();
- records.sort_by_key(|v|v.0);let mut bytes:u64=records.iter().map(|v|v.2).sum();let mut count=records.len();for (_,path,size) in records{if count<=128&&bytes<=CACHE_BYTES{break;}if fs::remove_file(path).is_ok(){count-=1;bytes=bytes.saturating_sub(size);}}
+ records.sort_by_key(|v|v.0);let mut bytes:u64=records.iter().map(|v|v.2).sum();let mut count=records.len();for (_,path,size) in records{if count<=CACHE_ENTRIES&&bytes<=CACHE_BYTES{break;}if fs::remove_file(path).is_ok(){count-=1;bytes=bytes.saturating_sub(size);}}
 }
 #[tauri::command]pub async fn full_wave_start(id:String,catalog:tauri::State<'_,CatalogState>,full:tauri::State<'_,FullWaveState>)->Result<String,String>{let catalog=catalog.inner().clone();let full=full.inner().clone();tauri::async_runtime::spawn_blocking(move||full.start(id,catalog)).await.map_err(err)?}
 #[tauri::command]pub fn full_wave_status(job_id:String,full:tauri::State<'_,FullWaveState>)->Result<FullSnapshot,String>{full.status(&job_id)}

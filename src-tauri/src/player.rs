@@ -4,8 +4,9 @@ use rodio::{OutputStream, OutputStreamHandle, Sink, Source};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::{HashMap, HashSet, VecDeque},
     fs::{self, File}, io::Read, path::{Path, PathBuf},
-    sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}, mpsc::{self, Receiver, SyncSender, TrySendError}},
+    sync::{Arc, Condvar, Mutex, OnceLock, atomic::{AtomicBool, AtomicUsize, Ordering}, mpsc::{self, Receiver, SyncSender, TrySendError}},
     time::{Duration, Instant, UNIX_EPOCH},
 };
 
@@ -20,12 +21,55 @@ const WAVE_MAX_PEAKS: usize = 4096;
 // 提速来自单条包络、恒定内存的流式降采样与缓存复用，绝不靠只画前一段。
 const WAVE_MINI_PEAKS: usize = 512;
 const WAVE_MINI_BUCKET_DIVISOR: u64 = 2_000;
-/// 波形解码全局串行。列表读取与设置页预生成共用，避免同时开两个解码器。
-static WAVE_DECODE_LOCK: Mutex<()> = Mutex::new(());
+/// 波形解码并发闸门（2026-12-15）：列表行可以并行解码（最多 fg_limit 个前台任务），
+/// 后台预热只在没有前台任务时跑一个，避免抢走正在看的波形和 CPU。
+#[derive(Clone,Copy,PartialEq,Eq)]
+enum WavePriority { Foreground, Background }
+struct WaveGateState { active_fg:usize, active_bg:usize, waiting_fg:usize }
+struct WaveDecodeGate { state:Mutex<WaveGateState>, ready:Condvar, fg_limit:usize }
+struct WaveSlot<'a>{ gate:&'a WaveDecodeGate, background:bool }
+impl Drop for WaveSlot<'_>{
+    fn drop(&mut self){
+        if let Ok(mut state)=self.gate.state.lock(){
+            if self.background{state.active_bg=state.active_bg.saturating_sub(1);}else{state.active_fg=state.active_fg.saturating_sub(1);}
+            self.gate.ready.notify_all();
+        }
+    }
+}
+impl WaveDecodeGate{
+    fn new()->Self{Self::with_limit(std::thread::available_parallelism().map(|n|n.get().clamp(2,3)).unwrap_or(2))}
+    fn with_limit(fg_limit:usize)->Self{Self{state:Mutex::new(WaveGateState{active_fg:0,active_bg:0,waiting_fg:0}),ready:Condvar::new(),fg_limit:fg_limit.max(1)}}
+    fn acquire(&self,priority:WavePriority)->Result<WaveSlot<'_>,String>{
+        let mut state=self.state.lock().map_err(|_|"波形分析锁不可用".to_string())?;
+        match priority{
+            WavePriority::Foreground=>{
+                state.waiting_fg+=1;
+                while state.active_fg>=self.fg_limit{
+                    state=match self.ready.wait(state){Ok(next)=>next,Err(poison)=>poison.into_inner()};
+                }
+                state.waiting_fg=state.waiting_fg.saturating_sub(1);
+                state.active_fg+=1;
+            }
+            WavePriority::Background=>{
+                // 后台只在没有任何前台等待/解码时拿一个槽位，确保滚动列表时预热自动让路。
+                while state.waiting_fg>0||state.active_fg>0||state.active_bg>=1{
+                    state=match self.ready.wait(state){Ok(next)=>next,Err(poison)=>poison.into_inner()};
+                }
+                state.active_bg+=1;
+            }
+        }
+        Ok(WaveSlot{gate:self,background:priority==WavePriority::Background})
+    }
+}
+static WAVE_GATE:OnceLock<WaveDecodeGate>=OnceLock::new();
+fn wave_gate()->&'static WaveDecodeGate{WAVE_GATE.get_or_init(WaveDecodeGate::new)}
 
 #[cfg(test)]
 #[path = "wave_acceptance.rs"]
 mod acceptance;
+#[cfg(test)]
+#[path = "wave_bench.rs"]
+mod bench;
 
 #[derive(Clone, Debug, Serialize)]
 pub struct PlayerSnapshot {
@@ -34,7 +78,7 @@ pub struct PlayerSnapshot {
 }
 impl Default for PlayerSnapshot {
     fn default() -> Self {
-        Self { id:None, state:"idle".into(), position:0.0, duration:None, volume:0.15, looping:false, error:None }
+        Self { id:None, state:"idle".into(), position:0.0, duration:None, volume:0.8, looping:false, error:None }
     }
 }
 
@@ -46,7 +90,7 @@ struct Inner {
     /// 用户选择的输出设备名；空串或 "default" 表示系统默认。
     device:Arc<Mutex<String>>,
 }
-enum Command { Load { id:String, path:PathBuf, position:f64 }, Control { action:String, value:Option<f64> } }
+enum Command { Load { id:String, path:PathBuf, position:f64, stop_if_same:bool }, Control { action:String, value:Option<f64> } }
 struct Request {
     command:Command, response:SyncSender<Result<PlayerSnapshot,String>>,
     cancelled:Arc<AtomicBool>, deadline:Instant,
@@ -63,7 +107,7 @@ impl PlayerState {
         let value=if name.trim().is_empty()||name=="default"{String::new()}else{name};
         if let Ok(mut slot)=self.inner.device.lock(){*slot=value;}
     }
-    pub(crate) fn play_derived(&self,id:String,path:PathBuf)->Result<PlayerSnapshot,String>{self.request(Command::Load{id,path,position:0.0})}
+    pub(crate) fn play_derived(&self,id:String,path:PathBuf)->Result<PlayerSnapshot,String>{self.request(Command::Load{id,path,position:0.0,stop_if_same:false})}
     fn snapshot(&self) -> Result<PlayerSnapshot,String> {
         self.inner.snapshot.lock().map(|v|v.clone()).map_err(|_|"播放器状态锁不可用".into())
     }
@@ -273,6 +317,20 @@ fn validate_control(action:&str,value:Option<f64>,duration:Option<f64>)->Result<
         _=>Err("未知播放控制操作".into()),
     }
 }
+/// 没有活动播放通道时（已停止 / 已播完），定位只移动播放头并进入「已暂停（已定位）」，
+/// 不打开声卡；随后 resume / 播放从该位置开始。
+fn cue_position(snapshot:&mut PlayerSnapshot,position:f64) {
+    snapshot.position=position;
+    snapshot.state="paused".into();
+}
+/// 无 sink 时 resume 的起点：只有暂停/已定位状态沿用播放头，停止/已结束仍从头部开始。
+fn resume_start_position(snapshot:&PlayerSnapshot)->f64 {
+    if snapshot.state=="paused"{snapshot.position.max(0.0)}else{0.0}
+}
+/// 再次点击正在试听/暂停的同一条素材小波形时切到停止；已停止/已结束或无活动声道的「已暂停（已定位）」不拦截，仍从点击位置试听。
+fn preview_toggle_stops(snapshot:&PlayerSnapshot,active_sink:bool,id:&str)->bool {
+    active_sink && snapshot.id.as_deref()==Some(id) && matches!(snapshot.state.as_str(),"playing"|"paused")
+}
 fn worker(receiver:Receiver<Request>,shared:Arc<Mutex<PlayerSnapshot>>,device:Arc<Mutex<String>>) {
     let mut snapshot=PlayerSnapshot::default();
     let mut playing:Option<Playing>=None;
@@ -285,13 +343,19 @@ fn worker(receiver:Receiver<Request>,shared:Arc<Mutex<PlayerSnapshot>>,device:Ar
                 }
                 let result:Result<(),String>=(||{
                     match request.command {
-                        Command::Load{id,path,position}=>{
-                            if let Some(old)=playing.take(){old.sink.stop();}
-                            snapshot.id=Some(id.clone());snapshot.state="loading".into();snapshot.position=0.0;
-                            snapshot.duration=None;snapshot.error=None;last=Some((id,path.clone()));publish(&shared,&snapshot);
-                            match start_audio(&path,snapshot.volume,position,&request.cancelled,&device){
-                                Ok((audio,duration))=>{playing=Some(audio);snapshot.duration=duration;snapshot.position=position;snapshot.state="playing".into();},
-                                Err(e)=>{fail(&mut snapshot,e.clone());return Err(e);}
+                        Command::Load{id,path,position,stop_if_same}=>{
+                            let active_sink=playing.as_ref().is_some_and(|audio|!audio.sink.empty());
+                            if stop_if_same&&preview_toggle_stops(&snapshot,active_sink,&id){
+                                if let Some(audio)=playing.take(){audio.sink.stop();}
+                                snapshot.state="stopped".into();snapshot.position=0.0;snapshot.error=None;
+                            } else {
+                                if let Some(old)=playing.take(){old.sink.stop();}
+                                snapshot.id=Some(id.clone());snapshot.state="loading".into();snapshot.position=0.0;
+                                snapshot.duration=None;snapshot.error=None;last=Some((id,path.clone()));publish(&shared,&snapshot);
+                                match start_audio(&path,snapshot.volume,position,&request.cancelled,&device){
+                                    Ok((audio,duration))=>{playing=Some(audio);snapshot.duration=duration;snapshot.position=position;snapshot.state="playing".into();},
+                                    Err(e)=>{fail(&mut snapshot,e.clone());return Err(e);}
+                                }
                             }
                         },
                         Command::Control{action,value}=>{
@@ -302,22 +366,33 @@ fn worker(receiver:Receiver<Request>,shared:Arc<Mutex<PlayerSnapshot>>,device:Ar
                                 "loop"=>snapshot.looping=value==Some(1.0),
                                 "pause"=>{let audio=playing.as_ref().ok_or("当前没有可暂停的音频")?;audio.sink.pause();snapshot.state="paused".into();snapshot.position=audio.position_offset+audio.sink.get_pos().as_secs_f64();},
                                 "resume"=>{
-                                    if let Some(audio)=&playing {audio.sink.play();snapshot.state="playing".into();}
+                                    if playing.as_ref().is_some_and(|audio|!audio.sink.empty()) {
+                                        let audio=playing.as_ref().unwrap();audio.sink.play();snapshot.state="playing".into();
+                                    }
                                     else {
+                                        if let Some(audio)=playing.take(){audio.sink.stop();}
                                         let (_,path)=last.as_ref().ok_or("请先选择一条素材并播放")?;
-                                        match start_audio(path,snapshot.volume,0.0,&request.cancelled,&device){
-                                            Ok((audio,duration))=>{playing=Some(audio);snapshot.duration=duration;snapshot.position=0.0;snapshot.state="playing".into();},
+                                        // 已暂停/已定位沿用播放头；停止/已结束从头部开始。
+                                        let position=resume_start_position(&snapshot);
+                                        match start_audio(path,snapshot.volume,position,&request.cancelled,&device){
+                                            Ok((audio,duration))=>{playing=Some(audio);snapshot.duration=duration;snapshot.position=position;snapshot.state="playing".into();},
                                             Err(e)=>{fail(&mut snapshot,e.clone());return Err(e);}
                                         }
                                     }
                                 },
                                 "seek"=>{
-                                    let audio=playing.as_mut().ok_or("请先播放音频再定位")?;
-                                    if audio.sink.empty(){return Err("音频已经结束，请重新播放后定位".into());}
-                                    audio.sink.try_seek(Duration::try_from_secs_f64(value.unwrap()).map_err(|e|e.to_string())?)
-                                        .map_err(|e|format!("当前音频无法定位：{e}"))?;
-                                    audio.position_offset=0.0;
-                                    snapshot.position=audio.sink.get_pos().as_secs_f64();
+                                    if playing.as_ref().is_some_and(|audio|!audio.sink.empty()) {
+                                        let audio=playing.as_mut().unwrap();
+                                        audio.sink.try_seek(Duration::try_from_secs_f64(value.unwrap()).map_err(|e|e.to_string())?)
+                                            .map_err(|e|format!("当前音频无法定位：{e}"))?;
+                                        audio.position_offset=0.0;
+                                        snapshot.position=audio.sink.get_pos().as_secs_f64();
+                                    } else {
+                                        // 已停止/已播完（或 sink 刚好结束）时不拦截，直接把播放头定位到目标位置。
+                                        if let Some(audio)=playing.take(){audio.sink.stop();}
+                                        if last.is_none(){return Err("请先选择一条素材再定位".into());}
+                                        cue_position(&mut snapshot,value.unwrap());
+                                    }
                                 },
                                 _=>unreachable!(),
                             }
@@ -362,7 +437,7 @@ pub async fn player_load(id:String,catalog:tauri::State<'_,CatalogState>,player:
     let catalog=catalog.inner().clone();let player=player.inner().clone();
     tauri::async_runtime::spawn_blocking(move||{
         let path=catalog.resolve_asset(&id)?;
-        let snapshot=player.request(Command::Load{id:id.clone(),path,position:0.0})?;
+        let snapshot=player.request(Command::Load{id:id.clone(),path,position:0.0,stop_if_same:false})?;
         let _=catalog.record_played(&id);Ok(snapshot)
     }).await.map_err(|e|e.to_string())?
 }
@@ -374,8 +449,21 @@ pub async fn player_preview_at(id:String,position:f64,catalog:tauri::State<'_,Ca
     tauri::async_runtime::spawn_blocking(move||{
         let path=catalog.resolve_asset(&id)?;
         validate_preview(position,crate::duration::seconds(&path).unwrap_or(f64::MAX))?;
-        let snapshot=player.request(Command::Load{id:id.clone(),path,position})?;
+        let snapshot=player.request(Command::Load{id:id.clone(),path,position,stop_if_same:false})?;
         let _=catalog.record_played(&id);Ok(snapshot)
+    }).await.map_err(|e|e.to_string())?
+}
+/// 小波形试听切换：同一条素材正在播放或暂停（有活动声道）时再次点击只停止；否则从点击位置试听。
+#[tauri::command]
+pub async fn player_preview_toggle_at(id:String,position:f64,catalog:tauri::State<'_,CatalogState>,player:tauri::State<'_,PlayerState>)->Result<PlayerSnapshot,String>{
+    validate_preview(position,f64::MAX)?;
+    let catalog=catalog.inner().clone();let player=player.inner().clone();
+    tauri::async_runtime::spawn_blocking(move||{
+        let path=catalog.resolve_asset(&id)?;
+        validate_preview(position,crate::duration::seconds(&path).unwrap_or(f64::MAX))?;
+        let snapshot=player.request(Command::Load{id:id.clone(),path,position,stop_if_same:true})?;
+        if snapshot.state=="playing"{let _=catalog.record_played(&id);}
+        Ok(snapshot)
     }).await.map_err(|e|e.to_string())?
 }
 /// 只接收本次会话已完成渲染的任务ID；调用方不能指定文件路径。
@@ -388,12 +476,12 @@ fn request_render_preview(render:&crate::layer_render::LayerRenderState,player:&
     // 必须先核验受控任务输出，未知任务不会启动播放器线程或打开设备。
     let path=render.resolve_output(job_id)?;
     // 派生渲染结果不作为素材库原文件，也不写入素材试听历史。
-    player.request(Command::Load{id:format!("render:{job_id}"),path,position:0.0})
+    player.request(Command::Load{id:format!("render:{job_id}"),path,position:0.0,stop_if_same:false})
 }
 #[tauri::command]
 pub async fn player_preview_full_at(id:String,position:f64,job_id:String,catalog:tauri::State<'_,CatalogState>,full:tauri::State<'_,crate::full_wave::FullWaveState>,player:tauri::State<'_,PlayerState>)->Result<PlayerSnapshot,String>{
  let catalog=catalog.inner().clone();let full=full.inner().clone();let player=player.inner().clone();
- tauri::async_runtime::spawn_blocking(move||{let path=full.resolve_position(&id,&job_id,position)?;let snapshot=player.request(Command::Load{id:id.clone(),path,position})?;let _=catalog.record_played(&id);Ok(snapshot)}).await.map_err(|e|e.to_string())?
+ tauri::async_runtime::spawn_blocking(move||{let path=full.resolve_position(&id,&job_id,position)?;let snapshot=player.request(Command::Load{id:id.clone(),path,position,stop_if_same:false})?;let _=catalog.record_played(&id);Ok(snapshot)}).await.map_err(|e|e.to_string())?
 }
 #[tauri::command]
 pub async fn player_control(action:String,value:Option<f64>,player:tauri::State<'_,PlayerState>)->Result<PlayerSnapshot,String>{
@@ -418,10 +506,21 @@ pub struct Waveform {
 // 6：波形改为覆盖整条音频（流式归并降采样，不再截断到 12/60 秒）；
 //    之前所有缓存都只含片段峰值，必须整批失效重算，否则界面会把片段误当全长。
 const WAVE_CACHE_VERSION: u32 = 6;
-const CACHE_ENTRIES: usize = 256;
-const CACHE_BYTES: u64 = 16 * 1024 * 1024;
+// 持久缓存预算（2026-12-15 调大）：默认音效库上千条，旧版 256 条/16MB 会不断淘汰仍在列表里的行。
+// 简化小波形单条约 2~4KB，完整波形单条约 16~40KB；预算按变体分开，避免列表缓存被完整波形挤掉。
+const CACHE_ENTRIES_MINI: usize = 16_384;
+const CACHE_BYTES_MINI: u64 = 128 * 1024 * 1024;
+const CACHE_ENTRIES_FULL: usize = 1_024;
+const CACHE_BYTES_FULL: u64 = 64 * 1024 * 1024;
 const CACHE_RECORD_BYTES: u64 = 128 * 1024;
-#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+fn cache_limits(variant:u8)->(usize,u64){
+    if variant==1{(CACHE_ENTRIES_MINI,CACHE_BYTES_MINI)}else{(CACHE_ENTRIES_FULL,CACHE_BYTES_FULL)}
+}
+/// 目录清理很贵（要 read_dir + stat 全部记录），不再每次命中都扫；
+/// 写入时每 32 次才裁剪一次，超限最多多出 31 条，下次裁剪即回落。
+static CACHE_WRITE_SEQ: AtomicUsize = AtomicUsize::new(0);
+const CACHE_TRIM_EVERY: usize = 32;
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 struct WaveIdentity { path:PathBuf, size:u64, modified_ns:u128, version:u32, variant:u8 }
 impl WaveIdentity {
     /// 完整波形的身份；生产路径统一走 for_variant，供测试与验收脚本沿用旧名字。
@@ -489,8 +588,11 @@ fn trim_cache(dir:&Path,max_entries:usize,max_bytes:u64)->std::io::Result<()>{
 fn write_cached(dir:&Path,identity:WaveIdentity,wave:&Waveform)->std::io::Result<()>{
     if !valid_wave(wave){return Ok(());}
     fs::create_dir_all(dir)?;
-    // Leave room BEFORE writing; a failed eviction must not grow the cache further.
-    trim_cache(dir,CACHE_ENTRIES-1,CACHE_BYTES-CACHE_RECORD_BYTES)?;
+    let (max_entries,max_bytes)=cache_limits(identity.variant);
+    // 写入前按间隔裁剪并给新记录留位置；裁剪失败时不继续写入，避免缓存无限增长。
+    if CACHE_WRITE_SEQ.fetch_add(1,Ordering::Relaxed)%CACHE_TRIM_EVERY==0{
+        trim_cache(dir,max_entries.saturating_sub(1),max_bytes.saturating_sub(CACHE_RECORD_BYTES))?;
+    }
     let target=dir.join(identity.filename());
     let data=serde_json::to_vec(&WaveRecordRef{identity:&identity,wave}).map_err(std::io::Error::other)?;
     if data.len() as u64>CACHE_RECORD_BYTES{return Ok(());}
@@ -503,23 +605,164 @@ fn write_cached(dir:&Path,identity:WaveIdentity,wave:&Waveform)->std::io::Result
 }
 #[derive(Serialize)]
 struct WaveRecordRef<'a>{identity:&'a WaveIdentity,wave:&'a Waveform}
-fn cached_waveform(path:&Path,cache:Option<&Path>,simple:bool)->Result<Waveform,String>{
-    let variant=if simple{1}else{0};
-    let before=WaveIdentity::for_variant(path,variant).ok();
-    if let (Some(dir),Some(identity))=(cache,before.as_ref()){
-        // Also trim on hits, so stale versions/leftover temporary files stay bounded.
-        let _=trim_cache(dir,CACHE_ENTRIES,CACHE_BYTES);
-        if let Some(wave)=read_cached(dir,identity){
-            if WaveIdentity::for_variant(path,variant).ok().as_ref()==Some(identity){return Ok(wave);}
+/// 同一缓存记录只允许一个解码者：后到的前台/预热请求直接等结果，不重复打开解码器。
+struct WaveInflight{result:Mutex<Option<Result<Waveform,String>>>,ready:Condvar}
+impl WaveInflight{
+    fn new()->Self{Self{result:Mutex::new(None),ready:Condvar::new()}}
+    fn finish(&self,result:Result<Waveform,String>){
+        let mut slot=self.result.lock().unwrap_or_else(|e|e.into_inner());
+        *slot=Some(result);
+        self.ready.notify_all();
+    }
+    fn finish_interrupted(&self,message:&str){
+        let mut slot=self.result.lock().unwrap_or_else(|e|e.into_inner());
+        if slot.is_none(){*slot=Some(Err(message.to_string()));self.ready.notify_all();}
+    }
+    fn wait(&self)->Result<Waveform,String>{
+        let mut slot=self.result.lock().unwrap_or_else(|e|e.into_inner());
+        loop{
+            if let Some(result)=slot.as_ref(){return result.clone();}
+            slot=self.ready.wait(slot).unwrap_or_else(|e|e.into_inner());
         }
     }
-    let wave=analyze_waveform(path,simple)?;
-    if let (Some(dir),Some(identity))=(cache,before){
-        if WaveIdentity::for_variant(path,variant).ok().as_ref()==Some(&identity){let _=write_cached(dir,identity,&wave);}
-    }
-    Ok(wave)
 }
-/// 波形解码的串行化由 WAVE_DECODE_LOCK 在 spawn_blocking 内排队完成，见 player_waveform。
+struct InflightGuard{key:String,entry:Arc<WaveInflight>,map:&'static Mutex<HashMap<String,Arc<WaveInflight>>>}
+impl Drop for InflightGuard{
+    fn drop(&mut self){
+        if let Ok(mut map)=self.map.lock(){
+            if map.get(&self.key).is_some_and(|entry|Arc::ptr_eq(entry,&self.entry)){map.remove(&self.key);}
+        }
+        self.entry.finish_interrupted("波形解码意外中断，请重试");
+    }
+}
+static WAVE_INFLIGHT:OnceLock<Mutex<HashMap<String,Arc<WaveInflight>>>>=OnceLock::new();
+fn wave_inflight()->&'static Mutex<HashMap<String,Arc<WaveInflight>>>{WAVE_INFLIGHT.get_or_init(||Mutex::new(HashMap::new()))}
+fn inflight_key(cache:Option<&Path>,path:&Path,identity:Option<&WaveIdentity>,variant:u8)->String{
+    match (cache,identity){
+        (Some(dir),Some(identity))=>format!("cache|{}|{}",dir.display(),identity.filename()),
+        _=>format!("direct|{}|{}",path.display(),variant),
+    }
+}
+/// 有效命中：读记录后再确认一次源文件身份没变（大小/修改时间/metadata 未被改写）。
+fn fresh_cached(dir:&Path,path:&Path,identity:&WaveIdentity,variant:u8)->Option<Waveform>{
+    let wave=read_cached(dir,identity)?;
+    (WaveIdentity::for_variant(path,variant).ok().as_ref()==Some(identity)).then_some(wave)
+}
+/// 核心读取：命中缓存不占解码槽位；未命中时先占槽位再按记录去重，前台最多并行 fg_limit 个。
+fn cached_waveform_with_priority(path:&Path,cache:Option<&Path>,simple:bool,priority:WavePriority)->Result<Waveform,String>{
+    let variant=if simple{1}else{0};
+    let identity=WaveIdentity::for_variant(path,variant).ok();
+    // 快路径：缓存在磁盘上就直接返回，不排队等正在解码的其他文件。
+    if let (Some(dir),Some(identity))=(cache,identity.as_ref()){
+        if let Some(wave)=fresh_cached(dir,path,identity,variant){return Ok(wave);}
+    }
+    let key=inflight_key(cache,path,identity.as_ref(),variant);
+    let slot=wave_gate().acquire(priority)?;
+    // 等槽位期间别的请求可能已经生成并写入同一记录；再查一次避免重复解码。
+    if let (Some(dir),Some(identity))=(cache,identity.as_ref()){
+        if let Some(wave)=fresh_cached(dir,path,identity,variant){return Ok(wave);}
+    }
+    let (leader, entry)={
+        let mut map=wave_inflight().lock().unwrap_or_else(|e|e.into_inner());
+        if let Some(existing)=map.get(&key).cloned(){(false,existing)}
+        else{
+            let entry=Arc::new(WaveInflight::new());
+            map.insert(key.clone(),entry.clone());
+            (true,entry)
+        }
+    };
+    if !leader{
+        // 已有解码者：先释放自己的槽位再等结果，避免等待者占着并发额度。
+        drop(slot);
+        return entry.wait();
+    }
+    // 注意：从这里开始不能再持有 map 锁，否则 guard 析构时重入同一把锁会自锁。
+    let guard=InflightGuard{key:key.clone(),entry:entry.clone(),map:wave_inflight()};
+    let outcome=(|| -> Result<Waveform,String> {
+        let wave=analyze_waveform(path,simple)?;
+        if let (Some(dir),Some(identity))=(cache,identity.as_ref()){
+            if WaveIdentity::for_variant(path,variant).ok().as_ref()==Some(identity){let _=write_cached(dir,identity.clone(),&wave);}
+        }
+        Ok(wave)
+    })();
+    entry.finish(outcome.clone());
+    drop(guard);
+    outcome
+}
+fn cached_waveform(path:&Path,cache:Option<&Path>,simple:bool)->Result<Waveform,String>{
+    cached_waveform_with_priority(path,cache,simple,WavePriority::Foreground)
+}
+/// 后台预热队列：只保留最新要预热的 id（去重、限量 512），单个工作线程逐条写入持久缓存。
+struct PreheatState{queue:VecDeque<(String,PathBuf)>,seen:HashSet<String>,worker:bool,catalog:Option<CatalogState>}
+static WAVE_PREHEAT:OnceLock<Mutex<PreheatState>>=OnceLock::new();
+fn wave_preheat_state()->&'static Mutex<PreheatState>{
+    WAVE_PREHEAT.get_or_init(||Mutex::new(PreheatState{queue:VecDeque::new(),seen:HashSet::new(),worker:false,catalog:None}))
+}
+fn preheat_key(dir:&Path,id:&str)->String{format!("{}|{}",dir.display(),id)}
+fn preheat_worker(catalog:CatalogState){
+    loop{
+        if !crate::settings_ops::cache_enabled(){
+            let mut state=wave_preheat_state().lock().unwrap_or_else(|e|e.into_inner());
+            state.queue.clear();state.seen.clear();state.worker=false;state.catalog=None;
+            return;
+        }
+        let next={
+            let mut state=wave_preheat_state().lock().unwrap_or_else(|e|e.into_inner());
+            match state.queue.pop_front(){
+                Some((id,dir))=>{state.seen.remove(&preheat_key(&dir,&id));(id,dir)},
+                None=>{state.worker=false;state.catalog=None;return;}
+            }
+        };
+        let (id,dir)=next;
+        if let Ok(path)=catalog.resolve_asset(&id){
+            let _=cached_waveform_with_priority(&path,Some(&dir),true,WavePriority::Background);
+        }
+        // 温和让出：后台预热不连续吃满磁盘/CPU，用户操作时立即由前台槽位优先。
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+/// 把一批素材 id 排入简化小波形预热队列；后台线程只在没有前台解码时运行，生成写入持久缓存。
+fn enqueue_preheat(catalog:CatalogState,ids:impl IntoIterator<Item=String>,dir:PathBuf)->usize{
+    if !crate::settings_ops::cache_enabled(){return 0;}
+    let mut state=wave_preheat_state().lock().unwrap_or_else(|e|e.into_inner());
+    let mut added=0;
+    for id in ids{
+        if id.is_empty()||state.queue.len()>=512{continue;}
+        let key=preheat_key(&dir,&id);
+        if !state.seen.insert(key){continue;}
+        state.queue.push_back((id,dir.clone()));
+        added+=1;
+    }
+    if added==0{return 0;}
+    if !state.worker{
+        state.worker=true;state.catalog=Some(catalog.clone());
+        let spawned=std::thread::Builder::new().name("sound-workbench-wave-preheat".into()).spawn(move||preheat_worker(catalog));
+        if spawned.is_err(){
+            state.worker=false;state.catalog=None;state.queue.clear();state.seen.clear();return 0;
+        }
+    }
+    added
+}
+/// 前台页面/启动时预热简化小波形：只入队不阻塞界面，实际解码由后台闸门调度。
+pub fn request_preheat(catalog:CatalogState,ids:Vec<String>,simple:bool)->usize{
+    enqueue_preheat(catalog,ids,crate::settings_ops::wave_dir(simple))
+}
+fn startup_preheat_ids(db:&Path)->Vec<String>{
+    let Ok(conn)=rusqlite::Connection::open_with_flags(db,rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)else{return Vec::new();};
+    let Ok(mut stmt)=conn.prepare("SELECT a.id FROM assets a WHERE a.status='ready' AND EXISTS(SELECT 1 FROM asset_libraries l WHERE l.asset_id=a.id AND l.library='sound') ORDER BY a.name COLLATE NOCASE, a.id LIMIT 60")else{return Vec::new();};
+    let Ok(rows)=stmt.query_map([],|row|row.get::<_,String>(0))else{return Vec::new();};
+    rows.flatten().collect()
+}
+/// 应用启动后在后台预热默认列表前 60 条的简化小波形；库为空或数据库不可读时静默跳过。
+pub fn startup_preheat(catalog:CatalogState)->usize{
+    let ids=startup_preheat_ids(&catalog.database_path());
+    if ids.is_empty(){return 0;}
+    request_preheat(catalog,ids,true)
+}
+#[tauri::command]
+pub fn waveform_preheat(ids:Vec<String>,simple:Option<bool>,catalog:tauri::State<'_,CatalogState>)->usize{
+    request_preheat(catalog.inner().clone(),ids,simple.unwrap_or(false))
+}
 fn analyze_waveform(path:&Path,simple:bool)->Result<Waveform,String>{
     // 与试听/混音共用gapless解码时间轴，避免MP3峰值包含编码延迟和填充。
     let mut source=PlaybackSource::open(path)?;
@@ -593,27 +836,24 @@ fn analyze_source_with(source:impl Source<Item=f32>,duration:Option<f64>,options
 }
 #[tauri::command]
 pub async fn player_waveform(id:String,simple:Option<bool>,catalog:tauri::State<'_,CatalogState>)->Result<Waveform,String>{
-    // 解码串行化：列表读取与设置页预生成共用同一把锁，在 spawn_blocking 线程内排队，
-    // 不占 async runtime 工作线程；锁内才解析缓存根，保证自定义路径与开关实时生效。
+    // 并发闸门/缓存命中快路径都在 cached_waveform_with_priority 内处理，在 spawn_blocking 线程内运行，
+    // 不占 async runtime 工作线程；缓存目录在调用时解析，保证自定义路径与开关实时生效。
     let catalog=catalog.inner().clone();
     let simple=simple.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move||{
-        let _guard=WAVE_DECODE_LOCK.lock().map_err(|_|"波形分析锁不可用".to_string())?;
         let cache=crate::settings_ops::cache_enabled().then(||crate::settings_ops::wave_dir(simple));
         let path=catalog.resolve_asset(&id)?;
-        cached_waveform(&path,cache.as_deref(),simple)
+        cached_waveform_with_priority(&path,cache.as_deref(),simple,WavePriority::Foreground)
     }).await.map_err(|e|e.to_string())?
 }
 /// 设置页「预生成波形缓存」用：已有有效缓存返回 Ok(false) 直接跳过，否则生成简化小波形返回 Ok(true)。
-/// 调用方在批量循环里逐个检查取消标记；本函数只负责单条、且与界面读取共用解码锁。
+/// 调用方在批量循环里逐个检查取消标记；本函数只负责单条，且与界面读取共用并发闸门与去重。
 pub fn pregenerate_wave_cache(source:&Path,dir:&Path,simple:bool)->Result<bool,String>{
-    let _guard=WAVE_DECODE_LOCK.lock().map_err(|_|"波形分析锁不可用".to_string())?;
-    let identity=WaveIdentity::for_variant(source,if simple{1}else{0}).ok();
-    if let Some(identity)=identity.as_ref(){
-        if read_cached(dir,identity).is_some(){return Ok(false);}
+    let variant=if simple{1}else{0};
+    if let Ok(identity)=WaveIdentity::for_variant(source,variant){
+        if fresh_cached(dir,source,&identity,variant).is_some(){return Ok(false);}
     }
-    let wave=analyze_waveform(source,simple)?;
-    if let Some(identity)=identity{let _=write_cached(dir,identity,&wave);}
+    cached_waveform_with_priority(source,Some(dir),simple,WavePriority::Foreground)?;
     Ok(true)
 }
 
@@ -817,7 +1057,7 @@ mod tests{
         assert!(player.inner.sender.lock().unwrap().is_none());let snapshot=player.snapshot().unwrap();assert_eq!(snapshot.state,"idle");assert!(snapshot.id.is_none());
     }
     #[test]
-    fn new_player_is_idle_without_opening_device(){let state=PlayerState::new();let s=state.snapshot().unwrap();assert_eq!(s.state,"idle");assert_eq!(s.volume,0.15);assert!(state.inner.sender.lock().unwrap().is_none());}
+    fn new_player_is_idle_without_opening_device(){let state=PlayerState::new();let s=state.snapshot().unwrap();assert_eq!(s.state,"idle");assert_eq!(s.volume,0.8);assert!(state.inner.sender.lock().unwrap().is_none());}
     #[test]
     fn controls_reject_invalid_and_out_of_range_values(){
         for value in [f64::NAN,f64::INFINITY,-1.0,1.1]{assert!(validate_control("volume",Some(value),None).is_err());}
@@ -854,11 +1094,160 @@ mod tests{
         assert!(wave.peaks.last().copied().unwrap()>0.9,"90 秒处的末尾瞬态必须显示出来");
     }
     #[test]
+    fn wave_gate_bounds_foreground_concurrency_and_defers_background(){
+        let gate=Arc::new(WaveDecodeGate::with_limit(2));
+        let (started_tx,started_rx)=mpsc::channel::<()>();
+        let (release_tx,release_rx)=mpsc::channel::<()>();
+        let release=Arc::new(Mutex::new(release_rx));
+        let active=Arc::new(AtomicUsize::new(0));let peak=Arc::new(AtomicUsize::new(0));
+        let mut handles=Vec::new();
+        for _ in 0..4{
+            let gate=gate.clone();let started_tx=started_tx.clone();let release=release.clone();let active=active.clone();let peak=peak.clone();
+            handles.push(std::thread::spawn(move||{
+                let _slot=gate.acquire(WavePriority::Foreground).unwrap();
+                let now=active.fetch_add(1,Ordering::SeqCst)+1;peak.fetch_max(now,Ordering::SeqCst);
+                let _=started_tx.send(());
+                let _=release.lock().unwrap().recv_timeout(Duration::from_secs(5));
+                active.fetch_sub(1,Ordering::SeqCst);
+            }));
+        }
+        drop(started_tx);
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(started_rx.recv_timeout(Duration::from_millis(80)).is_err(),"超过并发上限的请求不应进入解码");
+        assert_eq!(peak.load(Ordering::SeqCst),2);
+        let bg_gate=gate.clone();let (bg_tx,bg_rx)=mpsc::channel::<()>();
+        let bg_done=std::thread::spawn(move||{let _slot=bg_gate.acquire(WavePriority::Background).unwrap();let _=bg_tx.send(());});
+        assert!(bg_rx.recv_timeout(Duration::from_millis(80)).is_err(),"前台解码期间后台预热必须让路");
+        release_tx.send(()).unwrap();release_tx.send(()).unwrap();
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(peak.load(Ordering::SeqCst),2,"补位后前台并发仍不得超过上限");
+        release_tx.send(()).unwrap();release_tx.send(()).unwrap();
+        for handle in handles{handle.join().unwrap();}
+        bg_rx.recv_timeout(Duration::from_secs(2)).expect("前台空闲后后台预热应能继续");
+        bg_done.join().unwrap();
+    }
+    #[test]
+    fn inflight_waiter_receives_leader_result_and_interruption(){
+        let entry=Arc::new(WaveInflight::new());
+        let waiter={let entry=entry.clone();std::thread::spawn(move||entry.wait())};
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(!waiter.is_finished(),"等待者不能绕过正在进行的解码");
+        entry.finish(Err("解码失败".into()));
+        assert_eq!(waiter.join().unwrap().unwrap_err(),"解码失败");
+        let entry=Arc::new(WaveInflight::new());
+        let waiter={let entry=entry.clone();std::thread::spawn(move||entry.wait())};
+        entry.finish_interrupted("解码线程中断");
+        assert!(waiter.join().unwrap().unwrap_err().contains("中断"));
+    }
+    #[test]
+    fn concurrent_same_waveform_requests_share_one_cache_record(){
+        let temp=TestDir::new();let source=sample("pcm-44100.wav");
+        let mut handles=Vec::new();
+        for _ in 0..3{
+            let source=source.clone();let dir=temp.0.clone();
+            handles.push(std::thread::spawn(move||cached_waveform_with_priority(&source,Some(&dir),true,WavePriority::Foreground).unwrap()));
+        }
+        let waves:Vec<Waveform>=handles.into_iter().map(|handle|handle.join().unwrap()).collect();
+        assert!(!waves[0].peaks.is_empty());
+        assert!(waves.iter().all(|wave|wave.peaks==waves[0].peaks));
+        let records=fs::read_dir(&temp.0).unwrap().filter(|entry|entry.as_ref().is_ok_and(|entry|entry.path().extension().is_some_and(|ext|ext=="json"))).count();
+        assert_eq!(records,1,"并发命中同一素材只应生成一份记录");
+        let identity=WaveIdentity::for_variant(&source,1).unwrap();
+        assert!(read_cached(&temp.0,&identity).is_some());
+        // 解码失败要释放闸门与在途记录，后续请求不能卡死。
+        for _ in 0..6{assert!(cached_waveform_with_priority(Path::new("missing-waveform-input.wav"),None,false,WavePriority::Foreground).is_err());}
+    }
+    #[test]
+    fn cache_limits_are_variant_specific_and_generous(){
+        let (mini_entries,mini_bytes)=cache_limits(1);let (full_entries,full_bytes)=cache_limits(0);
+        assert!(mini_entries>=8_000&&mini_bytes>=64*1024*1024);
+        assert!(full_entries>=512&&full_bytes>=64*1024*1024);
+        assert!(mini_entries>full_entries);
+    }
+    fn wait_preheat_idle(){
+        let until=Instant::now()+Duration::from_secs(8);
+        loop{
+            let idle={let state=wave_preheat_state().lock().unwrap_or_else(|e|e.into_inner());state.queue.is_empty()&&!state.worker};
+            if idle{return;}
+            assert!(Instant::now()<until,"preheat worker timed out");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    #[test]
+    fn preheat_writes_mini_cache_for_ready_assets_and_skips_existing(){
+        let temp=TestDir::new();
+        let catalog=CatalogState::new(temp.0.join("catalog.sqlite")).unwrap();
+        let canonical=fs::canonicalize(sample("pcm-44100.wav")).unwrap();
+        let meta=fs::metadata(&canonical).unwrap();
+        let modified=meta.modified().unwrap().duration_since(UNIX_EPOCH).unwrap().as_nanos().to_string();
+        let id=uuid::Uuid::new_v4().to_string();
+        let conn=rusqlite::Connection::open(catalog.database_path()).unwrap();
+        conn.execute("INSERT INTO assets(id,path_key,path,name,format,size,modified,rate,channels,duration,status) VALUES(?1,?2,?2,'pcm-44100.wav','WAV',?3,?4,44100,1,0.5,'ready')",rusqlite::params![id,canonical.display().to_string(),meta.len(),modified]).unwrap();
+        conn.execute("INSERT INTO asset_libraries(asset_id,library) VALUES(?1,'sound')",[&id]).unwrap();
+        drop(conn);
+        assert_eq!(startup_preheat_ids(&catalog.database_path()),vec![id.clone()]);
+        let dir=temp.0.join("mini-cache");
+        assert_eq!(enqueue_preheat(catalog.clone(),vec![id.clone(),id.clone()],dir.clone()),1,"同一批重复 id 只入队一次");
+        wait_preheat_idle();
+        let identity=WaveIdentity::for_variant(&canonical,1).unwrap();
+        let record=dir.join(identity.filename());
+        let cached=read_cached(&dir,&identity).expect("预热应写入简化小波形缓存");
+        assert!(cached.peaks.len()<=WAVE_MINI_PEAKS);
+        let bytes=fs::read(&record).unwrap();
+        assert_eq!(enqueue_preheat(catalog.clone(),vec![id.clone()],dir.clone()),1);
+        wait_preheat_idle();
+        assert_eq!(fs::read(&record).unwrap(),bytes,"已有有效缓存不应被重写");
+        let records=fs::read_dir(&dir).unwrap().filter(|entry|entry.as_ref().is_ok_and(|entry|entry.path().extension().is_some_and(|ext|ext=="json"))).count();
+        assert_eq!(records,1);
+    }
+    #[test]
     fn volume_and_stop_commands_do_not_require_a_device(){
         let player=PlayerState::new();
         let volume=player.request(Command::Control{action:"volume".into(),value:Some(0.25)}).unwrap();
         assert_eq!(volume.volume,0.25);assert_eq!(volume.state,"idle");
         let stopped=player.request(Command::Control{action:"stop".into(),value:None}).unwrap();
         assert_eq!(stopped.state,"stopped");assert!(stopped.id.is_none());
+    }
+    #[test]
+    fn seek_without_active_sink_cues_playhead_instead_of_blocking(){
+        let player=PlayerState::new();
+        let missing=std::env::temp_dir().join(format!("sound-workbench-missing-{}.wav",uuid::Uuid::new_v4()));
+        // 加载失败会留下已选素材记录（last/id）且没有 sink，正好覆盖停止/结束后的无通道状态。
+        assert!(player.request(Command::Load{id:"fixture".into(),path:missing,position:0.0,stop_if_same:false}).is_err());
+        let cue=player.request(Command::Control{action:"seek".into(),value:Some(0.625)}).unwrap();
+        assert_eq!(cue.state,"paused");assert!((cue.position-0.625).abs()<1e-9);assert!(cue.error.is_none());
+        let stopped=player.request(Command::Control{action:"stop".into(),value:None}).unwrap();
+        assert_eq!(stopped.state,"stopped");assert_eq!(stopped.position,0.0);
+        let cue=player.request(Command::Control{action:"seek".into(),value:Some(0.25)}).unwrap();
+        assert_eq!(cue.state,"paused");assert!((cue.position-0.25).abs()<1e-9);
+        // 从未选择过素材时仍拒绝定位，但不再出现旧的「请先播放音频再定位」拦截文案。
+        let fresh=PlayerState::new();
+        let error=fresh.request(Command::Control{action:"seek".into(),value:Some(0.2)}).unwrap_err();
+        assert!(error.contains("请先选择一条素材再定位"),"unexpected error: {error}");
+        assert!(!error.contains("请先播放音频再定位"));
+    }
+    #[test]
+    fn resume_uses_cued_position_only_after_pause_or_seek(){
+        let cued=PlayerSnapshot{id:Some("fixture".into()),state:"paused".into(),position:0.75,duration:Some(2.0),..Default::default()};
+        assert_eq!(resume_start_position(&cued),0.75);
+        let stopped=PlayerSnapshot{state:"stopped".into(),position:0.75,..cued.clone()};
+        assert_eq!(resume_start_position(&stopped),0.0);
+        let ended=PlayerSnapshot{state:"ended".into(),position:2.0,..cued.clone()};
+        assert_eq!(resume_start_position(&ended),0.0);
+    }
+    #[test]
+    fn preview_toggle_stops_only_live_same_asset_playback(){
+        let live=PlayerSnapshot{id:Some("asset-a".into()),state:"playing".into(),position:1.2,duration:Some(3.0),..Default::default()};
+        assert!(preview_toggle_stops(&live,true,"asset-a"),"播放中再次点同一小波形应停止");
+        let paused=PlayerSnapshot{state:"paused".into(),..live.clone()};
+        assert!(preview_toggle_stops(&paused,true,"asset-a"),"暂停中再次点同一小波形应停止");
+        assert!(!preview_toggle_stops(&paused,false,"asset-a"),"无活动声道的定位待播仍应按点击位置试听");
+        assert!(!preview_toggle_stops(&live,true,"asset-b"),"点其他小波形保持切换试听");
+        assert!(!preview_toggle_stops(&live,false,"asset-a"),"声道已释放（播完/结束）按点击位置重新试听");
+        for state in ["stopped","ended","error","idle"]{
+            let other=PlayerSnapshot{state:state.into(),..live.clone()};
+            assert!(!preview_toggle_stops(&other,true,"asset-a"),"非播放/暂停态不拦截: {state}");
+        }
+        assert!(!preview_toggle_stops(&PlayerSnapshot{id:None,..live.clone()},true,"asset-a"));
     }
 }

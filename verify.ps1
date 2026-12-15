@@ -3,8 +3,30 @@ $ErrorActionPreference='Stop'
 $env:CARGO_HOME='D:/Ai-Files/Tools/BuildEnv/sfx-tools-rust/cargo'
 $env:RUSTUP_HOME='D:/Ai-Files/Tools/BuildEnv/sfx-tools-rust/rustup'
 $env:PATH="$env:CARGO_HOME/bin;$env:PATH"
-$env:RUSTUP_TOOLCHAIN='stable-x86_64-pc-windows-msvc'
+$env:RUSTUP_TOOLCHAIN='1.99.1-x86_64-pc-windows-msvc'
 $env:RUSTUP_AUTO_INSTALL='0'
+# VS 的 MSVC 环境：优先用 vswhere 定位，失败后按顺序检查两台机器的已知路径。
+$vcvars=$null
+$vswhere="${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+if(Test-Path $vswhere){
+    $install=(& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1)
+    if($install){
+        $candidate=Join-Path $install 'VC/Auxiliary/Build/vcvars64.bat'
+        if(Test-Path $candidate){$vcvars=$candidate}
+    }
+}
+if(!$vcvars){
+    foreach($candidate in @(
+        'D:/Ai-Files/Tools/BuildEnv/vs2022-cpp/VC/Auxiliary/Build/vcvars64.bat',
+        'C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat'
+    )){
+        if(Test-Path $candidate){$vcvars=$candidate;break}
+    }
+}
+if(!$vcvars){throw '未找到 MSVC vcvars64.bat（需要 VS 2022 Build Tools 的 C++ 组件）。'}
+cmd /c "call `"$vcvars`" >nul 2>&1 & set" | ForEach-Object { if($_ -match '^([A-Za-z_][A-Za-z0-9_]*)=(.*)$'){ Set-Item -Path "env:$($Matches[1])" -Value $Matches[2] } }
+if(-not (Get-Command cl.exe -ErrorAction SilentlyContinue)){throw '加载 MSVC 环境后仍找不到 cl.exe。'}
+if(-not (Get-Command link.exe -ErrorAction SilentlyContinue)){throw '加载 MSVC 环境后仍找不到 link.exe。'}
 Set-Location $PSScriptRoot
 $rustc="$env:CARGO_HOME/bin/rustc.exe"
 $cargo="$env:CARGO_HOME/bin/cargo.exe"

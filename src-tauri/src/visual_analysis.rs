@@ -5,7 +5,7 @@ use serde::{Serialize,Deserialize};
 use sha2::{Digest,Sha256};
 use std::{collections::VecDeque,fs::{self,File,OpenOptions},io::{Read,Write},path::{Path,PathBuf},sync::{Arc,Mutex,atomic::{AtomicBool,AtomicUsize,Ordering}},time::{Duration,Instant,UNIX_EPOCH}};
 use uuid::Uuid;
-const FFT:usize=1024;const TIME_BINS:usize=256;const FREQ_BINS:usize=64;const ENVELOPE_BINS:usize=2048;const VERSION:u32=2;const RECORD_LIMIT:u64=1024*1024;const CACHE_LIMIT:u64=32*1024*1024;
+const FFT:usize=1024;const TIME_BINS:usize=256;const FREQ_BINS:usize=64;const ENVELOPE_BINS:usize=2048;const VERSION:u32=2;const RECORD_LIMIT:u64=1024*1024;const CACHE_LIMIT:u64=128*1024*1024;const CACHE_ENTRIES:usize=256;
 fn err(e:impl std::fmt::Display)->String{e.to_string()}
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq)]struct Identity{path:PathBuf,size:u64,modified:String,version:u32}
 fn identity(catalog:&CatalogState,id:&str)->Result<Identity,String>{
@@ -39,8 +39,8 @@ impl VisualAnalysisState{
   if let Err(error)=std::thread::Builder::new().name("sound-workbench-visual-analysis".into()).spawn(move||{
    struct Guard(Arc<AtomicUsize>);impl Drop for Guard{fn drop(&mut self){self.0.fetch_sub(1,Ordering::AcqRel);}}let _guard=Guard(state.active.clone());
    let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||{
-    let result=match read_cache(&state.root,&source){Some(data)=>data,None=>{let mut reader=PlaybackSource::open(&source.path)?;let data=analyze(&mut reader,&cancel,|seconds,progress|{if let Ok(mut jobs)=state.jobs.lock(){if let Some(job)=jobs.iter_mut().find(|j|j.snapshot.job_id==job_id){job.snapshot.analyzed_seconds=seconds;job.snapshot.progress=Some(progress);}}})?;
-     if identity(&catalog,&id)?!=source{return Err("分析时素材发生变化，请重新扫描。".into());}if !cancel.load(Ordering::Acquire){write_cache(&state.root,&source,&data);}data}};
+    let result=match if crate::settings_ops::cache_enabled(){read_cache(&state.root,&source)}else{None}{Some(data)=>data,None=>{let mut reader=PlaybackSource::open(&source.path)?;let data=analyze(&mut reader,&cancel,|seconds,progress|{if let Ok(mut jobs)=state.jobs.lock(){if let Some(job)=jobs.iter_mut().find(|j|j.snapshot.job_id==job_id){job.snapshot.analyzed_seconds=seconds;job.snapshot.progress=Some(progress);}}})?;
+     if identity(&catalog,&id)?!=source{return Err("分析时素材发生变化，请重新扫描。".into());}if !cancel.load(Ordering::Acquire)&&crate::settings_ops::cache_enabled(){write_cache(&state.root,&source,&data);}data}};
     if identity(&catalog,&id)?!=source{return Err("频谱来源已变化。".into());}Ok::<_,String>(result)
    })).unwrap_or_else(|_|Err("频谱分析线程异常，请重试。".into()));
    if let Ok(mut jobs)=state.jobs.lock(){if let Some(job)=jobs.iter_mut().find(|j|j.snapshot.job_id==job_id){if cancel.load(Ordering::Acquire){job.snapshot.status="cancelled".into();}else{match result{Ok(data)=>{job.snapshot.analyzed_seconds=data.duration;job.snapshot.progress=Some(1.0);job.snapshot.result=Some(data);job.snapshot.status="completed".into();},Err(e)=>{job.snapshot.status="failed".into();job.snapshot.error=Some(e);}}}}}
@@ -96,7 +96,7 @@ fn read_cache(root:&Path,source:&Identity)->Option<VisualData>{if !safe_root(roo
 fn write_cache(root:&Path,source:&Identity,data:&VisualData){
  if !safe_root(root)||fs::create_dir_all(root).is_err(){return;}let Ok(bytes)=serde_json::to_vec(&Record{identity:source.clone(),data:data.clone()})else{return};if bytes.len() as u64>RECORD_LIMIT{return;}let target=root.join(key(source));if target.exists(){if read_cache(root,source).is_some(){return;}if fs::symlink_metadata(&target).map(|m|m.is_file()&&!link(&m)).unwrap_or(false){if fs::remove_file(&target).is_err(){return;}}else{return;}}
  let temporary=root.join(format!("{}.partial",Uuid::new_v4()));let Ok(mut file)=OpenOptions::new().write(true).create_new(true).open(&temporary)else{return};let failed=file.write_all(&bytes).is_err();drop(file);if failed||fs::hard_link(&temporary,&target).is_err(){let _=fs::remove_file(&temporary);return;}let _=fs::remove_file(temporary);
- let Ok(entries)=fs::read_dir(root)else{return};let mut files:Vec<_>=entries.flatten().filter_map(|e|{let p=e.path();let n=p.file_name()?.to_str()?;if n.len()!=69||!n.ends_with(".json")||!n.as_bytes()[..64].iter().all(|x|x.is_ascii_hexdigit()){return None;}let m=fs::symlink_metadata(&p).ok()?;if !m.is_file()||link(&m){return None;}Some((m.modified().ok(),p,m.len()))}).collect();files.sort_by_key(|e|e.0);let mut used=files.iter().map(|e|e.2).sum::<u64>();let mut count=files.len();for (_,p,size) in files{if count<=64&&used<=CACHE_LIMIT{break;}if fs::remove_file(p).is_ok(){count-=1;used=used.saturating_sub(size);}}
+ let Ok(entries)=fs::read_dir(root)else{return};let mut files:Vec<_>=entries.flatten().filter_map(|e|{let p=e.path();let n=p.file_name()?.to_str()?;if n.len()!=69||!n.ends_with(".json")||!n.as_bytes()[..64].iter().all(|x|x.is_ascii_hexdigit()){return None;}let m=fs::symlink_metadata(&p).ok()?;if !m.is_file()||link(&m){return None;}Some((m.modified().ok(),p,m.len()))}).collect();files.sort_by_key(|e|e.0);let mut used=files.iter().map(|e|e.2).sum::<u64>();let mut count=files.len();for (_,p,size) in files{if count<=CACHE_ENTRIES&&used<=CACHE_LIMIT{break;}if fs::remove_file(p).is_ok(){count-=1;used=used.saturating_sub(size);}}
 }
 #[tauri::command]pub async fn visual_analysis_start(id:String,catalog:tauri::State<'_,CatalogState>,visual:tauri::State<'_,VisualAnalysisState>)->Result<String,String>{let catalog=catalog.inner().clone();let visual=visual.inner().clone();tauri::async_runtime::spawn_blocking(move||visual.start(id,catalog)).await.map_err(err)?}
 #[tauri::command]pub fn visual_analysis_status(job_id:String,visual:tauri::State<'_,VisualAnalysisState>)->Result<VisualSnapshot,String>{visual.status(&job_id)}

@@ -24,7 +24,7 @@ const label=(seconds:number)=>`${Math.floor(seconds/60)}:${(seconds%60).toFixed(
 /** 源文件本身不在了：重试没有意义，必须明确告诉人"文件缺失"而不是"波形暂不可用"。 */
 export function isMissingSourceError(error:unknown){
  const message=String(error instanceof Error?error.message:error??'');
- return /素材不可访问|找不到指定|路径不存在|os error (2|3)\b|not found|文件缺失/i.test(message);
+ return /已失联|素材不可访问|文件不可访问|暂时不可访问|找不到指定|路径不存在|os error (2|3)\b|not found|文件缺失/i.test(message);
 }
 /** `simple`：整条音频压成 512 峰的单条单色包络（不分声道、峰值更少），列表渲染更快；内容仍是全长。 */
 export function MiniWaveform({asset,onChoose,simple=false}:{asset:CatalogAsset;onChoose?:(asset:CatalogAsset)=>void;simple?:boolean}){
@@ -50,12 +50,12 @@ export function MiniWaveform({asset,onChoose,simple=false}:{asset:CatalogAsset;o
  async function preview(fraction:number){
   if(!wave||!duration||previewBusy.current||!isTauri())return;
   previewBusy.current=true;setBusy(true);setError('');const version=revision.current;
-  try{onChoose?.(asset);await invoke('player_preview_at',{id:asset.id,position:waveformPosition(fraction,duration)});}
+  try{onChoose?.(asset);await invoke('player_preview_toggle_at',{id:asset.id,position:waveformPosition(fraction,duration)});}
   catch(e){if(live.current&&version===revision.current)setError(String(e));}
   finally{previewBusy.current=false;if(live.current)setBusy(false);}
  }
  const position=waveformPosition(cursor??keyboard,duration);
- return <div ref={root} className={`mini-waveform${busy?' is-busy':''}${simple?' is-simple':''}`} role="button" tabIndex={0} aria-label={`${asset.name} 波形试听，方向键定位，Enter 试听`} aria-disabled={!wave||busy} title={error||`鼠标点击试听 · ${wave?.truncated?'仅前段 · ':''}${label(position)}`}
+ return <div ref={root} className={`mini-waveform${busy?' is-busy':''}${simple?' is-simple':''}`} role="button" tabIndex={0} aria-label={`${asset.name} 波形试听，方向键定位，Enter 试听或停止`} aria-disabled={!wave||busy} title={error||`鼠标点击试听，再次点击停止 · ${wave?.truncated?'仅前段 · ':''}${label(position)}`}
   onDragStart={e=>{e.preventDefault();e.stopPropagation();}} draggable={false}
   onPointerDown={e=>{e.preventDefault();e.stopPropagation();e.currentTarget.focus({preventScroll:true});}} onPointerUp={e=>e.stopPropagation()} onDoubleClick={e=>e.stopPropagation()}
   onPointerMove={e=>{e.stopPropagation();const rect=e.currentTarget.getBoundingClientRect();setCursor(fractionAt(e.clientX,rect.left,rect.width));}}

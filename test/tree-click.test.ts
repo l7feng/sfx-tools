@@ -19,3 +19,14 @@ test('点已选中的目录：只切换展开状态',()=>{
  assert.equal(treeClick({hasChild:true,open:true,selected:true}),'toggle');
  assert.equal(treeClick({hasChild:true,open:false,selected:true}),'toggle');
 });
+
+test('搜索态点目录只选中：退出搜索、直接看该文件夹，不因已选中变收起',()=>{
+ assert.equal(treeClick({hasChild:true,open:true,selected:true,searching:true}),'select');
+ assert.equal(treeClick({hasChild:true,open:false,selected:false,searching:true}),'select');
+ assert.equal(treeClick({hasChild:false,open:false,selected:false,searching:true}),'select');
+});
+
+test('目录筛选时树强制展开，点任意行都只做选中',()=>{
+ assert.equal(treeClick({hasChild:true,open:true,selected:true,filtering:true}),'select');
+ assert.equal(treeClick({hasChild:true,open:false,selected:false,filtering:true}),'select');
+});

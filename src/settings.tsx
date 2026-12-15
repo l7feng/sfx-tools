@@ -4,11 +4,11 @@ import type {Preferences} from './preferences';
 import {useAppVersion} from './app-version';
 import {THEME_ACCENTS,useTheme} from './theme';
 import {MUSIC_DIMENSIONS,defaultMusicFilterTemplates,parseTemplateValues} from './music-filter-defaults';
-import {BackupSettings,CacheSettings,OutputDeviceSelect,TempSettings} from './settings-panels';
+import {BackupSettings,OutputDeviceSelect,StorageSettings} from './settings-panels';
 
 const TABS:[string,string][]=[
  ['display','显示与布局'],['playback','音频试听'],['sound','音效库'],['music','音乐库'],
- ['cache','缓存与临时文件'],['backup','数据备份'],['plugins','模块开关'],['tools','账号'],['about','关于']
+ ['cache','存储与缓存'],['backup','数据备份'],['plugins','模块开关'],['tools','账号'],['about','关于']
 ];
 const templateDrafts=(value:Record<string,string[]>)=>Object.fromEntries(MUSIC_DIMENSIONS.map(item=>[item.key,(value[item.key]??[]).join('，')]));
 /** 输入用本地草稿，失焦时解析并保存，避免边输入边去空导致无法输入逗号。 */
@@ -62,7 +62,7 @@ export function Settings({open,onClose,value,onChange,onResetLayout,onOpenTool,l
     {tab==='sound'&&<>
      <h3>音效库</h3>
      {check('multilingualSearch','跨语言搜索（中 / 英 / 日 / 韩）','默认关闭；开启后输一种语言，同时搜中/英/日/韩同义词；公式、格式、分类、标签、时长、收藏与播放列表筛选都不受影响')}
-     {check('metadataSearch','检索时包含内嵌元数据','默认关闭；与搜索栏的「含元数据」按钮联动，任一处改动都会保存。关闭后只搜文件名。仅 WAV/BWF 的 bext 与 iXML 字段参与匹配，MP3、FLAC、AIFF、M4A 没有这些内嵌字段')}
+     {check('metadataSearch','检索时包含内嵌元数据','默认关闭；与搜索栏的「含元数据」按钮联动，任一处改动都会保存。关闭后仍搜索文件名与库内自定义标签，只排除内嵌元数据。仅 WAV/BWF 的 bext 与 iXML 字段参与匹配，MP3、FLAC、AIFF、M4A 没有这些内嵌字段')}
      <p>本地静态词表，离线、不联网。词与词之间仍是「同时满足」，未登录词按字面匹配。</p>
      <p>内嵌元数据索引在导入／重扫时建立，BWF／iXML 回写后自动刷新；旧版本建立的库需重扫一次才能参与检索。两个搜索开关可以叠加，格式、分类、标签、时长、收藏与播放列表筛选都不受影响。</p>
      <p>音效库只登记原路径引用：添加路径不会复制、移动或改写音频。同一文件可同时被音乐库引用，共用素材 ID 与标注。</p>
@@ -76,7 +76,7 @@ export function Settings({open,onClose,value,onChange,onResetLayout,onOpenTool,l
      <button onClick={()=>set('filterTemplates',defaultMusicFilterTemplates())}>恢复默认筛选模板</button>
      <p>从音效库把已选素材「加入音乐库」不会复制文件，也不会改动音效库的记录。</p>
     </>}
-    {tab==='cache'&&(native?<><CacheSettings active={open} library={library} folder={folder}/><hr className="settings-divider"/><TempSettings active={open}/></>:<p>缓存与临时文件设置仅在桌面版可用。</p>)}
+    {tab==='cache'&&(native?<StorageSettings active={open} library={library} folder={folder}/>:<p>存储与缓存设置仅在桌面版可用。</p>)}
     {tab==='backup'&&(native?<BackupSettings active={open}/>:<p>数据备份仅在桌面版可用。</p>)}
     {tab==='plugins'&&<><h3>可插拔模块</h3>
      <p>三个模块均为 planned 骨架，未实测。开关默认全关；启用只打开只读命令，写入类命令仍返回 WRITE_BLOCKED，不写任何工程、音频或素材库记录。</p>

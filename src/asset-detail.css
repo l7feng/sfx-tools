@@ -59,3 +59,23 @@
 .detail-music-editor input{box-sizing:border-box;width:100%;font-size:12px}
 .detail-music-editor .detail-tag-actions{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:2px}
 .detail-music-editor .detail-tag-actions small{font-size:10px;color:var(--muted)}
+/* 5 库内自定义标签：标签胶囊带删除按钮 + 常驻「添加标签」入口（只写本机素材库）。 */
+.detail-tag{display:inline-flex;align-items:center;gap:1px;padding-right:3px}
+.detail-tag-remove{display:inline-flex;align-items:center;justify-content:center;width:16px;height:16px;min-height:16px;padding:0;border:0;border-radius:999px;background:transparent;color:var(--muted);font-size:12px;line-height:1;cursor:pointer}
+.detail-tag-remove:hover:not(:disabled){background:var(--line);color:var(--text)}
+.detail-tag-remove:disabled{opacity:.4;cursor:not-allowed}
+.detail-tag-add{display:flex;gap:6px;margin-top:8px}
+.detail-tag-add input{flex:1 1 auto;min-width:0;box-sizing:border-box;padding:4px 8px;font:12px var(--body);background:var(--raised);color:var(--text);border:1px solid var(--line);border-radius:4px}
+.detail-tag-add button{flex:0 0 auto;min-height:26px;padding:0 10px;font-size:11px}
+.detail-tag-help{margin:6px 0 0;color:var(--muted);font-size:10px;line-height:1.5}
+/* 2026-12-15：失联/不可访问素材的补救区（重新扫描此目录 / 从库中删除…）。 */
+.detail-remedy{margin:8px 12px 0;padding:8px 10px;border-left:2px solid var(--danger);border-radius:3px;background:color-mix(in srgb,var(--danger) 7%,transparent);font-size:11px;line-height:1.55}
+.detail-remedy>strong{display:block;color:var(--danger);font-size:12px;font-weight:500}
+.detail-remedy>p{margin:3px 0 0;color:var(--muted);overflow-wrap:anywhere}
+.detail-remedy-actions{display:flex;flex-wrap:wrap;gap:6px;margin-top:7px}
+.detail-remedy-actions button{min-height:24px;height:24px;padding:0 9px;border:1px solid var(--line);border-radius:3px;font-size:11px;color:var(--text);background:transparent;white-space:nowrap}
+.detail-remedy-actions button:hover:not(:disabled){border-color:var(--line-strong);color:var(--accent)}
+.detail-removal{margin-top:8px;padding:8px 9px;border:1px solid color-mix(in srgb,var(--danger) 45%,transparent);border-radius:4px;background:var(--raised)}
+.detail-removal p{margin:0;color:var(--text);overflow-wrap:anywhere}
+.detail-remedy-actions .danger-button{border-color:var(--danger-line);color:var(--danger)}
+.detail-remedy-actions .danger-button:hover:not(:disabled){border-color:var(--danger);color:var(--danger)}

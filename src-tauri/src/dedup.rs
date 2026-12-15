@@ -72,9 +72,9 @@ pub struct DedupSummary {
     pub truncated: bool,
 }
 
+/// 2026-12-15：去重工作目录迁到存储布局的 `data\dedup`（默认 D:\Apps\sfxtools\data\dedup）。
 fn default_workdir() -> PathBuf {
-    let base = std::env::var("APPDATA").map(PathBuf::from).unwrap_or_else(|_| std::env::temp_dir());
-    base.join("sfx-tools").join("dedup")
+    crate::storage::data_dir().join("dedup")
 }
 
 fn check_exe(path: &str) -> Result<PathBuf, String> {
@@ -238,7 +238,7 @@ pub fn dedup_groups(workdir: Option<String>) -> Result<DedupSummary, String> {
 
 // ---------- 程序定位：不让用户每次都去找 exe 路径 ----------
 //
-// 查找顺序：① 上次记下的路径（%APPDATA%\sfx-tools\dedup-exe.txt）→ ② 受限目录遍历。
+// 查找顺序：① 上次记下的路径（`data\dedup\exe.txt`，默认 `D:\Apps\sfxtools\data\dedup`）→ ② 受限目录遍历。
 // 遍历是**有界**的：只在少数常见安装根下按名称找 audio-dedup-gui.exe，限制目录深度与节点数，
 // 不扫全盘、不进系统目录，避免一次误操作把磁盘读穿。
 
@@ -352,10 +352,11 @@ mod tests {
     }
 
     #[test]
-    fn default_workdir_is_absolute_and_under_appdata() {
+    fn default_workdir_is_absolute_and_under_storage_data() {
         let dir = default_workdir();
         assert!(dir.is_absolute());
-        assert!(dir.to_string_lossy().contains("sfx-tools"));
+        assert!(dir.to_string_lossy().to_lowercase().contains("sfxtools"));
+        assert_eq!(dir.file_name().and_then(|v| v.to_str()), Some("dedup"));
     }
 
     #[test]

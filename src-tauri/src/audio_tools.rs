@@ -104,13 +104,9 @@ fn clip_name(source:&Path,start:f64,end:f64)->String{
  let stem:String=raw.chars().map(|c|if c.is_alphanumeric()||matches!(c,'-'|'_'|' '|'('|')'){c}else{'_'}).take(60).collect();
  format!("{}-片段-{start:.2}s-{end:.2}s.wav",if stem.trim().is_empty(){"clip"}else{stem.trim()})
 }
-fn clip_export(id:&str,start:f64,end:f64,folder:&str,catalog:&CatalogState)->Result<ExportResult,String>{
- let stamp=source_stamp(catalog,id)?;
- let destination=Path::new(folder);
- if !destination.is_absolute(){return Err("请选择绝对路径目标目录。".into());}
- reject_links(destination)?;
- if !destination.is_dir(){return Err("导出目标目录不存在。".into());}
- let destination=fs::canonicalize(destination).map_err(err)?;
+/// 渲染选区为 PCM16 WAV 的公共实现：只读打开源素材，校验后写到 destination。
+/// replace=true 仅用于应用自管的拖拽临时目录；导出到用户目录始终 replace=false（同名不覆盖）。
+fn clip_write(stamp:&Stamp,start:f64,end:f64,destination:&Path,replace:bool,catalog:&CatalogState)->Result<(PathBuf,u64,f64),String>{
  let mut source=PlaybackSource::open(&stamp.path)?;
  let rate=source.sample_rate();let channels=source.channels();
  if !(1..=2).contains(&channels)||!(1..=192000).contains(&rate){return Err("片段导出支持不高于192kHz的单/双声道素材。".into());}
@@ -119,9 +115,15 @@ fn clip_export(id:&str,start:f64,end:f64,folder:&str,catalog:&CatalogState)->Res
  let frames=((end-start)*rate as f64).round() as u64;
  if frames==0{return Err("片段长度不足一个采样。".into());}
  source.try_seek(Duration::from_secs_f64(start)).map_err(|e|format!("无法定位到片段起点：{e}"))?;
- let target=destination.join(clip_name(&stamp.path,start,end));
- if target.exists(){return Err("导出目标同名文件已存在，未覆盖。".into());}
- let partial=destination.join(format!(".{}.{}.partial",clip_name(&stamp.path,start,end),Uuid::new_v4()));
+ let name=clip_name(&stamp.path,start,end);
+ let target=destination.join(&name);
+ if target.exists(){
+  if !replace{return Err("导出目标同名文件已存在，未覆盖。".into());}
+  let meta=fs::symlink_metadata(&target).map_err(err)?;
+  if !meta.is_file()||is_link(&meta){return Err("片段临时目录含链接或非普通文件，已停止。".into());}
+  fs::remove_file(&target).map_err(err)?;
+ }
+ let partial=destination.join(format!(".{name}.{}.partial",Uuid::new_v4()));
  let mut cleanup=Cleanup{paths:vec![partial.clone()]};
  let file=OpenOptions::new().create_new(true).write(true).open(&partial).map_err(err)?;
  let mut writer=BufWriter::with_capacity(65536,file);
@@ -142,11 +144,79 @@ fn clip_export(id:&str,start:f64,end:f64,folder:&str,catalog:&CatalogState)->Res
  writer.flush().map_err(err)?;writer.get_ref().sync_all().map_err(err)?;drop(writer);drop(source);
  let bytes=44+frames*channels as u64*2;
  if identity(&partial)?.size!=bytes{return Err("片段WAV长度核验失败。".into());}
- if source_stamp(catalog,id)?!=stamp{return Err("导出期间源素材发生变化，未交付结果。".into());}
+ if source_stamp(catalog,&stamp.id)?!=*stamp{return Err("导出期间源素材发生变化，未交付结果。".into());}
  rename_new(&partial,&target)?;cleanup.paths.push(target.clone());cleanup.paths.clear();
+ Ok((target,bytes,frames as f64/rate as f64))
+}
+fn clip_export(id:&str,start:f64,end:f64,folder:&str,catalog:&CatalogState)->Result<ExportResult,String>{
+ let stamp=source_stamp(catalog,id)?;
+ let destination=Path::new(folder);
+ if !destination.is_absolute(){return Err("请选择绝对路径目标目录。".into());}
+ reject_links(destination)?;
+ if !destination.is_dir(){return Err("导出目标目录不存在。".into());}
+ let destination=fs::canonicalize(destination).map_err(err)?;
+ let (target,bytes,_)=clip_write(&stamp,start,end,&destination,false,catalog)?;
  Ok(ExportResult{paths:vec![target.display().to_string()],bytes})
 }
 #[tauri::command]pub async fn audio_clip_export(id:String,start:f64,end:f64,folder:String,catalog:tauri::State<'_,CatalogState>)->Result<ExportResult,String>{let catalog=catalog.inner().clone();tauri::async_runtime::spawn_blocking(move||clip_export(&id,start,end,&folder,&catalog)).await.map_err(err)?}
+
+// 3B 拖拽导出：框选后由后台把当前选区渲染成临时 WAV，拖给 DAW 的是这份片段文件。
+// 临时文件只落在应用本地数据目录的 clip-drag-v1 下；启动时和每次生成前按 24 小时过期清理，
+// 总量超过 256 MiB 时从最旧的开始删；只处理普通文件，不跟随链接。
+const CLIP_DRAG_TTL_SECS:u64=24*3600;
+const CLIP_DRAG_LIMIT:u64=256*1024*1024;
+#[derive(Clone)]
+struct PreparedDrag{key:String,stamp:Stamp,path:PathBuf,identity:Identity,duration:f64}
+#[derive(Clone)]
+pub struct ClipDragState{root:PathBuf,prepared:Arc<Mutex<Option<PreparedDrag>>>,render:Arc<Mutex<()>>}
+#[derive(Serialize)]pub struct ClipDragFile{pub name:String,pub bytes:u64,pub duration:f64,pub cached:bool}
+impl ClipDragState{
+ pub fn new(root:PathBuf)->Self{let _=sweep_clip_drag(&root);Self{root,prepared:Arc::new(Mutex::new(None)),render:Arc::new(Mutex::new(()))}}
+ fn root(&self)->Result<PathBuf,String>{
+  if !self.root.is_absolute(){return Err("片段临时目录必须是绝对路径。".into());}
+  reject_links(&self.root)?;fs::create_dir_all(&self.root).map_err(err)?;
+  if !fs::metadata(&self.root).map_err(err)?.is_dir(){return Err("片段临时目录不可用。".into());}
+  fs::canonicalize(&self.root).map_err(err)
+ }
+ fn prepare_into(&self,id:&str,start:f64,end:f64,catalog:&CatalogState)->Result<(PathBuf,ClipDragFile),String>{
+  let _serial=self.render.lock().map_err(|_|"片段临时目录状态锁不可用")?;
+  let stamp=source_stamp(catalog,id)?;
+  let key=format!("{}|{}|{}",id,start.to_bits(),end.to_bits());
+  if let Some(last)=self.prepared.lock().map_err(|_|"片段临时目录状态锁不可用")?.clone(){
+   if last.key==key&&last.stamp==stamp&&identity(&last.path).ok().as_ref()==Some(&last.identity){
+    let name=last.path.file_name().and_then(|value|value.to_str()).unwrap_or("clip.wav").to_string();
+    return Ok((last.path.clone(),ClipDragFile{name,bytes:last.identity.size,duration:last.duration,cached:true}));
+   }
+  }
+  let root=self.root()?;
+  sweep_clip_drag(&root)?;
+  let (path,bytes,duration)=clip_write(&stamp,start,end,&root,true,catalog)?;
+  let actual=identity(&path)?;
+  let name=path.file_name().and_then(|value|value.to_str()).unwrap_or("clip.wav").to_string();
+  *self.prepared.lock().map_err(|_|"片段临时目录状态锁不可用")?=Some(PreparedDrag{key,stamp,path:path.clone(),identity:actual,duration});
+  Ok((path,ClipDragFile{name,bytes,duration,cached:false}))
+ }
+ pub fn prepare(&self,id:&str,start:f64,end:f64,catalog:&CatalogState)->Result<ClipDragFile,String>{Ok(self.prepare_into(id,start,end,catalog)?.1)}
+ pub fn prepare_path(&self,id:&str,start:f64,end:f64,catalog:&CatalogState)->Result<PathBuf,String>{Ok(self.prepare_into(id,start,end,catalog)?.0)}
+}
+fn sweep_clip_drag(root:&Path)->Result<(),String>{
+ let meta=match fs::symlink_metadata(root){Ok(meta)=>meta,Err(error) if error.kind()==std::io::ErrorKind::NotFound=>return Ok(()),Err(error)=>return Err(err(error))};
+ if !meta.is_dir()||is_link(&meta){return Err("片段临时目录无效或包含链接。".into());}
+ let now=std::time::SystemTime::now();let mut files=Vec::new();
+ for entry in fs::read_dir(root).map_err(err)?{
+  let entry=entry.map_err(err)?;let path=entry.path();let meta=match fs::symlink_metadata(&path){Ok(meta)=>meta,Err(_)=>continue};
+  if is_link(&meta)||!meta.is_file(){continue;}
+  files.push((path,meta.modified().unwrap_or(std::time::UNIX_EPOCH),meta.len()));
+ }
+ let mut total=files.iter().map(|file|file.2).sum::<u64>();
+ files.sort_by_key(|file|file.1);
+ for (path,modified,size) in files{
+  let expired=now.duration_since(modified).map(|age|age.as_secs()>CLIP_DRAG_TTL_SECS).unwrap_or(false);
+  if expired||total>CLIP_DRAG_LIMIT{let _=fs::remove_file(&path);total=total.saturating_sub(size);}
+ }
+ Ok(())
+}
+#[tauri::command]pub async fn audio_clip_drag_prepare(id:String,start:f64,end:f64,catalog:tauri::State<'_,CatalogState>,clips:tauri::State<'_,ClipDragState>)->Result<ClipDragFile,String>{let catalog=catalog.inner().clone();let clips=clips.inner().clone();tauri::async_runtime::spawn_blocking(move||clips.prepare(&id,start,end,&catalog)).await.map_err(err)?}
 
 
 #[cfg(test)]mod tests{
@@ -193,5 +263,35 @@ fn clip_export(id:&str,start:f64,end:f64,folder:&str,catalog:&CatalogState)->Res
   let result=clip_export(&id,0.01,0.02,&folder.display().to_string(),f.catalog()).unwrap();assert_eq!(result.paths.len(),1);assert_eq!(result.bytes,44+80*2*2);let output=samples(&result.paths[0]);assert_eq!(output.len(),160);let first=output[0] as usize;assert!((72..=88).contains(&first),"seek drifted to frame {first}");for index in 0..80{assert_eq!(output[index*2] as usize,first+index);assert_eq!(output[index*2+1] as usize,first+index);}assert_eq!(fs::read(&path).unwrap(),before);
   assert!(clip_export(&id,0.01,0.02,&folder.display().to_string(),f.catalog()).is_err());
   for (start,end) in [(-0.1,0.02),(0.02,0.01),(0.0,f64::NAN),(0.1,0.16),(0.2,0.21)]{assert!(clip_export(&id,start,end,&folder.display().to_string(),f.catalog()).is_err());}
+ }
+ #[test]fn clip_drag_prepare_renders_managed_temp_clip_and_reuses_cache(){
+  let f=Fixture::new();let original:Vec<i16>=(0..1000).flat_map(|n|[n as i16,n as i16]).collect();let id=f.source(8000,2,&original);let path=f.catalog().resolve_asset(&id).unwrap();let before=fs::read(&path).unwrap();
+  let state=ClipDragState::new(f.root.join("clip-drag"));
+  let first=state.prepare_into(&id,0.01,0.02,f.catalog()).unwrap();
+  let root=fs::canonicalize(f.root.join("clip-drag")).unwrap();
+  assert_eq!(first.0.parent(),Some(root.as_path()),"临时片段必须落在应用自管临时目录");
+  let stem=path.file_stem().unwrap().to_string_lossy().to_string();
+  assert_eq!(first.1.name,format!("{stem}-片段-0.01s-0.02s.wav"));assert_eq!(first.1.bytes,44+80*2*2);assert!((first.1.duration-0.01).abs()<1e-9);assert!(!first.1.cached);
+  let output=samples(first.0.to_str().unwrap());assert_eq!(output.len(),160);let head=output[0] as usize;assert!((72..=88).contains(&head),"seek drifted to frame {head}");
+  for index in 0..80{assert_eq!(output[index*2] as usize,head+index);assert_eq!(output[index*2+1] as usize,head+index);}
+  let second=state.prepare(&id,0.01,0.02,f.catalog()).unwrap();assert!(second.cached);assert_eq!(second.name,first.1.name);assert_eq!(second.bytes,first.1.bytes);
+  assert!(state.prepare(&id,0.02,0.01,f.catalog()).is_err());
+  assert_eq!(fs::read(&path).unwrap(),before,"源素材不能被改写");
+  // 同一选区再次生成时允许覆盖自管目录里的同名临时文件，内容重新渲染；无关文件不动。
+  let unrelated=root.join("keep.txt");fs::write(&unrelated,b"keep").unwrap();fs::write(&first.0,b"stale clip").unwrap();
+  let other=state.prepare_into(&id,0.0,0.01,f.catalog()).unwrap();assert!(!other.1.cached);assert_ne!(other.0,first.0);
+  let again=state.prepare_into(&id,0.01,0.02,f.catalog()).unwrap();assert_eq!(again.1.bytes,44+80*2*2);assert_eq!(samples(again.0.to_str().unwrap()).len(),160);assert_eq!(fs::read(&unrelated).unwrap(),b"keep");
+  // 源素材变化后缓存失效且准备失败，不交付过期片段。
+  OpenOptions::new().append(true).open(&path).unwrap().write_all(&[0]).unwrap();
+  assert!(state.prepare(&id,0.01,0.02,f.catalog()).is_err());
+ }
+ #[test]fn clip_drag_sweep_expires_old_files_and_keeps_fresh_ones(){
+  let f=Fixture::new();let dir=f.root.join("clip-drag-sweep");fs::create_dir(&dir).unwrap();
+  let fresh=dir.join("fresh.wav");let old=dir.join("old.wav");fs::write(&fresh,b"fresh").unwrap();fs::write(&old,b"old").unwrap();
+  OpenOptions::new().write(true).open(&old).unwrap().set_modified(std::time::SystemTime::now()-Duration::from_secs(CLIP_DRAG_TTL_SECS+60)).unwrap();
+  let nested=dir.join("nested");fs::create_dir(&nested).unwrap();fs::write(nested.join("inside.wav"),b"nested").unwrap();
+  sweep_clip_drag(&dir).unwrap();
+  assert!(fresh.exists(),"未过期临时片段应保留");assert!(!old.exists(),"超过 24 小时的临时片段应清理");assert!(nested.join("inside.wav").exists(),"只清理顶层普通文件，不递归也不删目录");
+  assert!(sweep_clip_drag(&f.root.join("missing-dir")).is_ok(),"目录不存在时安静返回");
  }
 }

@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {displayPath,filterPage,formatBytes} from '../src/catalog-client.ts';
+import {displayPath,filterPage,formatBytes,parentFolder} from '../src/catalog-client.ts';
 import type {CatalogAsset} from '../src/catalog-client.ts';
 
 const asset=(name:string,path:string,format='WAV'):CatalogAsset=>({id:name,path,name,format,size:1,modified:'2020-01-01',rate:null,channels:null,duration:null,status:'ready',error:null,favorite:false,tags:[]});
@@ -28,4 +28,19 @@ test('formatBytes 三段进制',()=>{
  assert.equal(formatBytes(1023),'1023 B');
  assert.equal(formatBytes(1024),'1.0 KB');
  assert.equal(formatBytes(1048576),'1.0 MB');
+});
+
+test('parentFolder 取素材所在目录，保留后端 \\\\?\\ 路径写法',()=>{
+ assert.equal(parentFolder('C:\\a\\b.wav'),'C:\\a');
+ assert.equal(parentFolder('\\\\?\\E:\\Ai音乐库（原创）-My\\07-紧张追赶\\01-冷峙.wav'),'\\\\?\\E:\\Ai音乐库（原创）-My\\07-紧张追赶');
+ assert.equal(parentFolder('\\\\?\\E:\\f.wav'),'\\\\?\\E:\\');
+ assert.equal(parentFolder('C:\\f.wav'),'C:\\');
+ assert.equal(parentFolder('\\\\?\\UNC\\nas\\share\\dir\\a.wav'),'\\\\?\\UNC\\nas\\share\\dir');
+ assert.equal(parentFolder('\\\\nas\\share\\a.wav'),'\\\\nas\\share');
+ assert.equal(parentFolder('/a/b'),'/a');
+ assert.equal(parentFolder('D:\\folder\\'),'D:\\');
+ assert.equal(parentFolder('C:\\'),'C:\\');
+ assert.equal(parentFolder(''),null);
+ assert.equal(parentFolder('file.wav'),null);
+ assert.equal(parentFolder('\\\\?\\UNC'),null);
 });

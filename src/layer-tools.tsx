@@ -3,6 +3,7 @@ import {invoke,isTauri} from '@tauri-apps/api/core';
 import type {CatalogAsset} from './catalog-client';
 import {appendLayer,safeLayer,updateLayer,pruneLayerState,refreshLayerMetadata,LAYER_LIMIT,LAYER_SECONDS,type LayerClip} from './layer-state';
 import {renderRecipe,renderRecipeKey,renderIsActive,renderMatches,renderReady,renderProgress,type RenderSnapshot} from './layer-render-state';
+import {clipsInitialFolder} from './settings-client';
 import './layer-tools.css';
 const key='sound-workbench-layer-v1';
 type LayerSnapshot={clips:LayerClip[];error:string};
@@ -62,6 +63,7 @@ export function LayerTools(){
  const exportRender=()=>run(async()=>{
   if(!ready||!job?.job_id)return;
   let initial:string|null=null;try{initial=localStorage.getItem('sound-workbench-layer-export-folder-v1');}catch{/* 目录记忆不可用仍可导出 */}
+  if(!initial)initial=await clipsInitialFolder();
   const folder=await invoke<string|null>('catalog_pick_folder',{initial});if(!folder)return;
   const result=await invoke<{path:string;bytes:number}>('layer_render_export',{jobId:job.job_id,folder});
   try{localStorage.setItem('sound-workbench-layer-export-folder-v1',folder);}catch{/* 不影响已导出的文件 */}

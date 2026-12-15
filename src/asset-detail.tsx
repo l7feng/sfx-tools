@@ -1,13 +1,16 @@
 import React,{useEffect,useState} from 'react';
 import {invoke} from '@tauri-apps/api/core';
-import {formatBytes,displayPath,keyLabel,type CatalogAsset} from './catalog-client';
+import {formatBytes,displayPath,keyLabel,parentFolder,type CatalogAsset} from './catalog-client';
+import {pruneLayer} from './layer-tools';
 import {BwfMetadataPanel,useBwfMeta} from './bwf-metadata';
 import {timeLabel} from './demo-data';
 import './asset-detail.css';
 
 type Group='favorite'|'file'|'music'|'tags'|'meta'|'path';
 const GROUPS:Record<Group,boolean>={'favorite':true,'file':true,'music':true,'tags':true,'meta':false,'path':false};
-const STATUS_LABELS:Record<string,string>={ready:'可用',missing:'文件缺失',unavailable:'不可访问',changed:'已变化',error:'读取失败'};
+const STATUS_LABELS:Record<string,string>={ready:'可用',missing:'已失联',unavailable:'不可访问',changed:'已变化',error:'读取失败'};
+/** 从库中删除预览（与后端 library_tools::RemovalPreview 对齐）。 */
+type RemovalPreview={token:string;assets:number;directories:number;bytes:number;favorites:number;tags:number;notes:number;playlists:number;history:number;paths:string[]};
 /** 音乐信息全部落在本机标签里（维度:值），不改写原音频；曲风兼容早期「曲风:」前缀。 */
 const MUSIC_FIELDS:{key:string;label:string;aliases?:string[]}[]=[
  {key:'艺术家',label:'艺术家'},{key:'专辑',label:'专辑'},{key:'BPM',label:'BPM'},
@@ -42,16 +45,19 @@ function Group({id,title,open,onToggle,action,children}:{id:Group;title:string;o
  * 素材详情栏：顶部摘要卡 + 收藏与分组 / 我的标签 / 文件信息 / 音乐信息 / 内嵌元数据 / 原始文件位置。
  * 摘要只放识别素材要用的信息；技术细节与编辑入口按需展开，避免整栏从上到下全是键值行。
  */
-export function AssetDetail({asset,library='sound',groups=[],onChanged,onCollapse}:{asset:CatalogAsset;library?:'sound'|'music';groups?:string[];onChanged:(patch:Partial<CatalogAsset>)=>void;onCollapse:()=>void}){
+export function AssetDetail({asset,library='sound',groups=[],onChanged,onCollapse,onRemoved}:{asset:CatalogAsset;library?:'sound'|'music';groups?:string[];onChanged:(patch:Partial<CatalogAsset>)=>void;onCollapse:()=>void;onRemoved?:()=>void}){
  const [open,setOpen]=useState<Record<Group,boolean>>(GROUPS);
  const [editing,setEditing]=useState(false);
  const [draft,setDraft]=useState(asset.tags.join('，'));
+ const [newTag,setNewTag]=useState('');
  const [editingMusic,setEditingMusic]=useState(false),[musicDraft,setMusicDraft]=useState<Record<string,string>>({});
  const [editingGroup,setEditingGroup]=useState(false),[groupSelect,setGroupSelect]=useState(asset.favorite_group??''),[newGroup,setNewGroup]=useState('');
  const [busy,setBusy]=useState(false),[error,setError]=useState(''),[notice,setNotice]=useState('');
+ // 2026-12-15：失联/不可访问素材的补救操作——重新扫描所在目录，或确认后从库中删除（磁盘文件保留）。
+ const [removal,setRemoval]=useState<RemovalPreview|null>(null);
  const {meta,metaError,reload}=useBwfMeta(asset.id);
 
- useEffect(()=>{setDraft(asset.tags.join('，'));setEditing(false);setEditingMusic(false);setEditingGroup(false);setError('');setNotice('');},[asset.id]);
+ useEffect(()=>{setDraft(asset.tags.join('，'));setEditing(false);setEditingMusic(false);setEditingGroup(false);setNewTag('');setError('');setNotice('');setRemoval(null);},[asset.id]);
  useEffect(()=>{if(!asset.id)return;setOpen(GROUPS);setGroupSelect(asset.favorite_group??'');setNewGroup('');},[asset.id]);
 
  const toggle=(id:Group)=>setOpen(old=>({...old,[id]:!old[id]}));
@@ -60,13 +66,40 @@ export function AssetDetail({asset,library='sound',groups=[],onChanged,onCollaps
   try{await work();setNotice(message);}catch(e){setError(String(e));}
  }
  async function saveTags(){
-  setBusy(true);setError('');
+  setBusy(true);setError('');setNotice('');
   try{
    const tags=[...new Set(draft.split(/[,，;；\n]/).map(tag=>tag.trim()).filter(Boolean))];
    await invoke('catalog_set_tags',{id:asset.id,tags});
-   setDraft(tags.join('，'));onChanged({tags});setEditing(false);
+   setDraft(tags.join('，'));onChanged({tags});setEditing(false);setNotice('标签已保存到本机素材库');
   }catch(e){setError(String(e));}finally{setBusy(false);}
  }
+ /** 5 库内自定义标签：所有增删都写进 SQLite 现有 tags 体系（catalog_set_tags），不写文件元数据。 */
+ async function persistTags(tags:string[],message:string){
+  await invoke('catalog_set_tags',{id:asset.id,tags});
+  setDraft(tags.join('，'));onChanged({tags});setNotice(message);
+ }
+ async function addTag(){
+  if(busy)return;
+  const additions=[...new Set(newTag.split(/[,，;；\n]/).map(tag=>tag.trim()).filter(Boolean))];
+  if(!additions.length)return;
+  setError('');setNotice('');
+  const fresh=additions.filter(tag=>!asset.tags.includes(tag));
+  if(!fresh.length){setError('这些标签已经存在。');return;}
+  if(fresh.some(tag=>[...tag].length>40)){setError('单个标签不能超过40个字符。');return;}
+  const tags=[...asset.tags,...fresh];
+  if(tags.length>20){setError('每条素材最多20个标签。');return;}
+  setBusy(true);
+  try{await persistTags(tags,fresh.length===1?`已添加标签「${fresh[0]}」`:`已添加 ${fresh.length} 个标签`);setNewTag('');}
+  catch(e){setError(String(e));}finally{setBusy(false);}
+ }
+ async function removeTag(tag:string){
+  if(busy)return;
+  setError('');setNotice('');
+  setBusy(true);
+  try{await persistTags(asset.tags.filter(item=>item!==tag),`已删除标签「${tag}」`);}
+  catch(e){setError(String(e));}finally{setBusy(false);}
+ }
+ function toggleTagEditor(){if(!editing)setDraft(asset.tags.join('，'));setEditing(value=>!value);setError('');setNotice('');}
  function beginMusic(){setMusicDraft(Object.fromEntries(MUSIC_FIELDS.map(field=>[field.key,musicFieldValue(asset.tags,field)])));setEditingMusic(true);}
  async function saveMusic(){
   setBusy(true);setError('');
@@ -95,10 +128,36 @@ export function AssetDetail({asset,library='sound',groups=[],onChanged,onCollaps
   }catch(e){setError(String(e));}finally{setBusy(false);}
  }
 
+ async function rescanFolder(){
+  const folder=parentFolder(asset.path);
+  if(!folder){setError('无法确定素材所在目录，请在左侧目录树中右键文件夹选择「重新扫描此文件夹」。');return;}
+  setBusy(true);setError('');setNotice('');
+  try{await invoke<string>('catalog_start',{root:folder,library});setRemoval(null);setNotice(`已开始重新扫描：${displayPath(folder)}`);onChanged({});}
+  catch(e){setError(String(e));}finally{setBusy(false);}
+ }
+ async function previewRemoval(){
+  setBusy(true);setError('');setNotice('');
+  try{const preview=await invoke<RemovalPreview>('catalog_remove_preview',{ids:[asset.id]});setRemoval(preview);}
+  catch(e){setError(String(e));}finally{setBusy(false);}
+ }
+ async function confirmRemoval(){
+  if(!removal)return;
+  setBusy(true);setError('');setNotice('');
+  try{
+   await invoke('player_control',{action:'stop',value:null}).catch(()=>{});
+   const count=await invoke<number>('catalog_remove_commit',{token:removal.token});
+   pruneLayer({ids:[asset.id]});
+   setRemoval(null);
+   if(onRemoved)onRemoved();
+   else setNotice(`已从库中移除 ${count} 条素材及关联；磁盘文件保留`);
+  }catch(e){setError(String(e));}finally{setBusy(false);}
+ }
+
  const channels=asset.channels==null?'未知':asset.channels===1?'Mono':asset.channels===2?'Stereo':`${asset.channels} 声道`;
  const embedded=metaError?'读取失败':meta?(meta.has_bext||meta.has_ixml?[meta.has_bext?'bext':null,meta.has_ixml?'iXML':null].filter(Boolean).join(' · '):'暂无嵌入元数据'):'读取中…';
  const groupOptions=[...new Set([...(asset.favorite_group?[asset.favorite_group]:[]),...groups])].sort((a,b)=>a.localeCompare(b,'zh-Hans'));
  const status=asset.status&&asset.status!=='ready'?STATUS_LABELS[asset.status]??asset.status:'';
+ const missingFolder=parentFolder(asset.path);
 
  return <div className="asset-detail">
   <div className="detail-title">
@@ -122,6 +181,19 @@ export function AssetDetail({asset,library='sound',groups=[],onChanged,onCollaps
    <p className="detail-summary-path" title={displayPath(asset.path)}>{displayPath(asset.path)}</p>
   </div>
 
+  {status&&<div className="detail-remedy" role="status">
+   <strong>{asset.status==='missing'?'文件已失联':`素材${status}`}</strong>
+   <p>{asset.error||'文件当前不可访问；可重新扫描所在目录，文件回来后会自动恢复可用。'}</p>
+   <div className="detail-remedy-actions">
+    <button disabled={busy||!missingFolder} title={missingFolder?`重新扫描 ${displayPath(missingFolder)}：文件回来了会恢复可用，确认消失的记录会在扫描收尾时清理`:'无法确定所在目录'} onClick={()=>void rescanFolder()}>重新扫描此目录</button>
+    <button disabled={busy} title="只从两库删除这条记录及其收藏/标签/备注/历史关联；磁盘文件保留" onClick={()=>void previewRemoval()}>从库中删除…</button>
+   </div>
+   {removal&&<div className="detail-removal" role="alertdialog" aria-label="确认从库中删除">
+    <p>将从两库移除这条素材及收藏 {removal.favorites}、标签、备注 {removal.notes}、播放列表 {removal.playlists}、试听历史 {removal.history} 关联；不可恢复。磁盘文件保留。</p>
+    <div className="detail-remedy-actions"><button className="danger-button" disabled={busy} onClick={()=>void confirmRemoval()}>{busy?'处理中…':'确认从库中删除'}</button><button disabled={busy} onClick={()=>setRemoval(null)}>取消</button></div>
+   </div>}
+  </div>}
+
   <Group id="favorite" title="收藏与分组" open={open.favorite} onToggle={toggle} action={!editingGroup&&<button className="detail-edit" onClick={beginGroup}>{asset.favorite_group?'改分组':'设分组'}</button>}>
    {editingGroup?<div className="detail-group-editor">
      <label><span>已有分组</span><select aria-label="收藏分组" value={groupSelect} disabled={busy} onChange={event=>{setGroupSelect(event.target.value);setNewGroup('');}}><option value="">未分组</option>{groupOptions.map(name=><option key={name} value={name}>{name}</option>)}</select></label>
@@ -133,14 +205,21 @@ export function AssetDetail({asset,library='sound',groups=[],onChanged,onCollaps
     </dl>}
   </Group>
 
-  <Group id="tags" title="我的标签" open={open.tags} onToggle={toggle} action={<button className="detail-edit" onClick={()=>{setEditing(value=>!value);setError('');}}>{editing?'取消':'编辑'}</button>}>
+  <Group id="tags" title="我的标签" open={open.tags} onToggle={toggle} action={<button className="detail-edit" onClick={toggleTagEditor}>{editing?'取消':'批量编辑'}</button>}>
    {editing?<div className="detail-tag-editor">
      <textarea aria-label="素材标签，逗号分隔" rows={2} value={draft} disabled={busy} placeholder="雨，森林，远雷" onChange={event=>setDraft(event.target.value)}/>
      <div className="detail-tag-actions">
       <button disabled={busy} onClick={()=>void saveTags()}>{busy?'保存中…':'保存标签'}</button>
-      <small>最多20个，每个40字；只写本机目录。</small>
+      <small>最多20个，每个40字；只写入本机素材库（SQLite），不修改音频文件。</small>
      </div>
-    </div>:<div className="detail-tags">{asset.tags.length?asset.tags.map(tag=><span key={tag} className="detail-tag">{tag}</span>):<p className="detail-empty">还没有标签</p>}</div>}
+    </div>:<>
+     <div className="detail-tags">{asset.tags.length?asset.tags.map(tag=><span key={tag} className="detail-tag">{tag}<button type="button" className="detail-tag-remove" disabled={busy} aria-label={`删除标签 ${tag}`} title={`删除标签「${tag}」`} onClick={()=>void removeTag(tag)}>×</button></span>):<p className="detail-empty">还没有标签</p>}</div>
+     <div className="detail-tag-add">
+      <input aria-label="添加标签" placeholder="输入标签，回车添加" value={newTag} maxLength={40} disabled={busy} onChange={event=>{setNewTag(event.target.value);if(error)setError('');}} onKeyDown={event=>{if(event.key==='Enter'){event.preventDefault();void addTag();}else if(event.key==='Escape'){setNewTag('');}}}/>
+      <button disabled={busy||!newTag.trim()} onClick={()=>void addTag()}>{busy?'保存中…':'添加标签'}</button>
+     </div>
+     <p className="detail-tag-help">标签只保存在本机素材库（SQLite），不写入文件元数据；在搜索框输入标签词即可检索，也可在「列设置」开启标签列。</p>
+    </>}
   </Group>
 
   <Group id="file" title="文件信息" open={open.file} onToggle={toggle}>
@@ -184,6 +263,6 @@ export function AssetDetail({asset,library='sound',groups=[],onChanged,onCollaps
 
   {notice&&<p className="detail-notice" role="status">{notice}</p>}
   {error&&<p role="alert" className="asset-error">{error}</p>}
-  {asset.error&&<p className="asset-error">{asset.error}</p>}
+  {asset.error&&asset.status==='ready'&&<p className="asset-error">{asset.error}</p>}
  </div>;
 }

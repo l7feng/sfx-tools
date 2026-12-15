@@ -2,9 +2,16 @@
 use std::{fs, path::PathBuf};
 
 pub fn startup_guard() -> Result<Option<fs::File>,String> {
-    let root=PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("无法取得本机应用数据目录")?).join("local.sfxtools.desktop");
-    fs::create_dir_all(&root).map_err(|e|e.to_string())?;
-    match acquire_lock(root.join("startup.lock"))?{
+    // 2026-12-15：单实例锁跟随当前存储布局的 data 目录（默认 D:\Apps\sfxtools\data\startup.lock）。
+    let data=crate::storage::data_dir();
+    fs::create_dir_all(&data).map_err(|e|e.to_string())?;
+    // 旧版本仍用 %LOCALAPPDATA%\local.sfxtools.desktop\startup.lock 判重；它被占用说明旧版还在运行，
+    // 若继续启动会新旧两套库各写各的，先提示关闭旧版（旧版退出后首次启动会自动复制迁移）。
+    if legacy_instance_running(){
+        message("检测到旧版本 SFX TOOLS 仍在运行。\n\n请先关闭旧版本（含任务栏中的旧窗口），再启动本次的程序；启动后旧数据会自动复制到新的存储目录，旧数据原样保留。");
+        return Ok(None);
+    }
+    match acquire_lock(data.join("startup.lock"))?{
         Some(file)=>Ok(Some(file)),
         None=>{
             #[cfg(windows)] {
@@ -20,6 +27,18 @@ pub fn startup_guard() -> Result<Option<fs::File>,String> {
             }
             Ok(None)
         },
+    }
+}
+
+/// 旧版（AppData 平铺目录）实例是否仍在运行：尝试抢占旧版 startup.lock，抢不到即说明被占用。
+fn legacy_instance_running()->bool{
+    let Some(legacy)=crate::storage::legacy_root_if_distinct() else{return false;};
+    let lock=legacy.join("startup.lock");
+    if !lock.exists(){return false;}
+    match acquire_lock(lock){
+        Ok(Some(file))=>{drop(file);false},
+        Ok(None)=>true,
+        Err(_)=>false,
     }
 }
 
@@ -64,6 +83,60 @@ fn visible_path(path:&std::path::Path)->String{
     let value=path.display().to_string();
     if let Some(rest)=value.strip_prefix(r"\\?\UNC\"){format!(r"\\{rest}")}else{value.trim_start_matches(r"\\?\").to_string()}
 }
+/// explorer 的定位参数必须是 `/select,"路径"`：只给路径部分加引号。
+/// 如果整个 `/select,...` 被引号包起来（`Command::arg` 碰到含空格的参数就会这样），
+/// explorer 会把整段当成普通路径解析失败，落到默认文件夹或什么都不选中。
+/// Windows 文件名不允许 `"`，路径无需再转义。仅作为 Shell 定位失败时的兜底。
+#[cfg(windows)]
+fn reveal_args(path:&std::path::Path)->String{format!("/select,\"{}\"",visible_path(path))}
+/// 首选 Shell 定位：`SHOpenFolderAndSelectItems` 会打开目标所在文件夹并选中目标本身，
+/// 即使该文件夹已经在资源管理器里打开，也会复用窗口并滚动到目标文件。
+/// 直接用 `explorer.exe /select,` 时，已打开的文件夹窗口常常只被激活而不选中文件，
+/// 这正是「只打开窗口、停在文件夹里」的原因。
+#[cfg(windows)]
+fn shell_reveal(path:&std::path::Path)->Result<(),String>{
+    use windows::core::HSTRING;
+    use windows::Win32::System::Com::{CoInitializeEx,CoUninitialize,COINIT_APARTMENTTHREADED,COINIT_DISABLE_OLE1DDE};
+    use windows::Win32::UI::Shell::{ILCreateFromPathW,ILFree,SHOpenFolderAndSelectItems};
+    let target=visible_path(path);
+    std::thread::Builder::new().name("sfx-explorer-select".into()).spawn(move||unsafe{
+        let init=CoInitializeEx(None,COINIT_APARTMENTTHREADED|COINIT_DISABLE_OLE1DDE);
+        if init.is_err(){return Err(format!("Shell 初始化失败：0x{:08X}",init.0 as u32));}
+        struct ComGuard;
+        impl Drop for ComGuard{fn drop(&mut self){unsafe{CoUninitialize();}}}
+        let _guard=ComGuard;
+        let wide=HSTRING::from(target);
+        let pidl=ILCreateFromPathW(&wide);
+        if pidl.is_null(){return Err("无法解析要定位的路径。".into());}
+        let selected=SHOpenFolderAndSelectItems(pidl as *const _,None,0);
+        ILFree(Some(pidl as *const _));
+        selected.map_err(|e|format!("Shell 定位失败：{e}"))
+    }).map_err(|e|format!("无法启动定位线程：{e}"))?.join().map_err(|_|"定位线程异常退出。".to_string())?
+}
+/// 在资源管理器中定位并选中文件或文件夹（工具栏「打开位置」、Alt+Enter、
+/// 详情「在资源管理器中显示」、列表/目录树右键共用）。
+pub fn reveal_path(path:&std::path::Path)->Result<(),String>{
+    #[cfg(windows)]{
+        use std::os::windows::process::CommandExt;
+        if let Err(shell_error)=shell_reveal(path){
+            // 兜底：旧式 explorer 参数。路径无空格时也能选中；失败时把两种错误一起回报。
+            std::process::Command::new("explorer.exe").raw_arg(reveal_args(path))
+                .spawn().map_err(|e|format!("无法打开文件位置：{e}（Shell 定位失败：{shell_error}）"))?;
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]{let _=path;Err("资源管理器定位目前仅支持 Windows。".into())}
+}
+/// 打开文件夹本身（任务抽屉「打开目录」、设置「打开缓存目录 / 备份文件夹」共用）。
+/// 需要定位并选中文件时用 [`reveal_path`]。
+pub fn open_folder(path:&std::path::Path)->Result<(),String>{
+    #[cfg(windows)]{
+        std::process::Command::new("explorer.exe").arg(visible_path(path))
+            .spawn().map_err(|e|format!("无法打开目录：{e}"))?;
+        Ok(())
+    }
+    #[cfg(not(windows))]{let _=path;Err("打开目录目前仅支持 Windows。".into())}
+}
 
 pub fn message(text:&str){
     #[cfg(windows)] unsafe{
@@ -77,9 +150,7 @@ pub fn message(text:&str){
 pub async fn catalog_reveal(catalog:tauri::State<'_,crate::catalog::CatalogState>,id:String)->Result<(),String>{
     let catalog=catalog.inner().clone();
     let path=tauri::async_runtime::spawn_blocking(move||catalog.resolve_asset(&id)).await.map_err(|e|e.to_string())??;
-    std::process::Command::new("explorer.exe").arg(format!("/select,{}",visible_path(&path)))
-        .spawn().map_err(|e|format!("无法打开文件位置：{e}"))?;
-    Ok(())
+    reveal_path(&path)
 }
 
 #[tauri::command]
@@ -129,9 +200,7 @@ pub fn reveal_folder(path:String)->Result<(),String>{
     let target=PathBuf::from(path.trim());
     if !target.is_absolute(){return Err("请提供绝对路径。".into());}
     if !target.is_dir(){return Err("目录不存在或不可访问。".into());}
-    std::process::Command::new("explorer.exe").arg(visible_path(&target))
-        .spawn().map_err(|e|format!("无法打开目录：{e}"))?;
-    Ok(())
+    open_folder(&target)
 }
 
 #[cfg(test)] mod tests{
@@ -143,5 +212,11 @@ pub fn reveal_folder(path:String)->Result<(),String>{
  #[test] fn display_paths_keep_unc_and_unicode(){
   assert_eq!(visible_path(std::path::Path::new(r"\\?\UNC\server\share\声音.wav")),r"\\server\share\声音.wav");
   assert_eq!(visible_path(std::path::Path::new(r"\\?\D:\声音.wav")),r"D:\声音.wav");
+ }
+ #[cfg(windows)]
+ #[test] fn reveal_args_quote_only_the_path_so_explorer_can_select(){
+  assert_eq!(reveal_args(std::path::Path::new(r"\\?\D:\音效 库\a.wav")),"/select,\"D:\\音效 库\\a.wav\"");
+  assert_eq!(reveal_args(std::path::Path::new(r"\\?\UNC\server\share\a b.wav")),"/select,\"\\\\server\\share\\a b.wav\"");
+  assert!(!reveal_args(std::path::Path::new(r"D:\a b.wav")).starts_with("\"/select,"));
  }
 }

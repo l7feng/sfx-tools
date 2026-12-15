@@ -7,23 +7,27 @@ export type WaveformOptions={simple?:boolean};
 export const waveformKey=(asset:WaveformAsset)=>JSON.stringify([asset.id,asset.size,asset.modified]);
 const abortError=()=>new Error('波形请求已取消');
 
-/** One decoder at a time, shared across detail player and visible list rows. */
-export function createWaveformScheduler(fetchWave:FetchWave,maxQueue=64,maxCache=64){
- const cache=new Map<string,WaveformData>(),jobs=new Map<string,Job>();
- let queue:Job[]=[],active:Job|null=null;
+/** Shared scheduler with bounded concurrency: visible list rows decode in parallel
+ *  (up to maxConcurrent), while the selected asset still gets priority ordering. */
+export function createWaveformScheduler(fetchWave:FetchWave,maxQueue=96,maxCache=256,maxConcurrent=3){
+ const cache=new Map<string,WaveformData>(),jobs=new Map<string,Job>(),active=new Set<Job>();
+ let queue:Job[]=[];
+ const limit=Math.max(1,Math.trunc(maxConcurrent));
  function settle(job:Job,wave:WaveformData|null,error?:unknown){
   for(const waiter of job.waiters){waiter.signal?.removeEventListener('abort',waiter.abort);if(error!==undefined)waiter.reject(error);else waiter.resolve(wave!);}
   job.waiters.clear();jobs.delete(job.key);
  }
  function pump(){
-  if(active)return;
+  if(active.size>=limit)return;
   queue=queue.filter(job=>job.waiters.size>0);
   queue.sort((a,b)=>b.priority-a.priority);
-  const job=queue.shift();if(!job)return;active=job;
-  void Promise.resolve().then(()=>fetchWave(job.id,job.simple)).then(wave=>{
-   cache.set(job.key,wave);while(cache.size>maxCache)cache.delete(cache.keys().next().value!);
-   settle(job,wave);
-  },error=>settle(job,null,error)).finally(()=>{active=null;pump();});
+  while(active.size<limit&&queue.length){
+   const job=queue.shift()!;active.add(job);
+   void Promise.resolve().then(()=>fetchWave(job.id,job.simple)).then(wave=>{
+    cache.set(job.key,wave);while(cache.size>maxCache)cache.delete(cache.keys().next().value!);
+    settle(job,wave);
+   },error=>settle(job,null,error)).finally(()=>{active.delete(job);pump();});
+  }
  }
  function get(asset:WaveformAsset,priority=0,signal?:AbortSignal,options?:WaveformOptions):Promise<WaveformData>{
   if(signal?.aborted)return Promise.reject(abortError());
@@ -44,7 +48,7 @@ export function createWaveformScheduler(fetchWave:FetchWave,maxQueue=64,maxCache
   const promise=new Promise<WaveformData>((resolve,reject)=>{
    const waiter:Waiter={resolve,reject,signal,abort:()=>{
     current.waiters.delete(waiter);signal?.removeEventListener('abort',waiter.abort);reject(abortError());
-    if(current!==active&&current.waiters.size===0){queue=queue.filter(item=>item!==current);jobs.delete(current.key);}
+    if(!active.has(current)&&current.waiters.size===0){queue=queue.filter(item=>item!==current);jobs.delete(current.key);}
    }};
    current.waiters.add(waiter);signal?.addEventListener('abort',waiter.abort,{once:true});
   });
@@ -94,6 +98,11 @@ export const getWaveform=withWaveformRetry(shared.get);
 
 export function fractionAt(clientX:number,left:number,width:number){return width>0?Math.max(0,Math.min(1,(clientX-left)/width)):0;}
 export function waveformPosition(fraction:number,duration:number){return Number.isFinite(duration)&&duration>0?Math.max(0,Math.min(1,fraction))*duration:0;}
+/** 反转预览只把已解码的峰值与声道轨道按时间轴镜像，不伪造随机波形；数据本身仍是同一组峰值。 */
+export function reverseEnvelope(peaks:readonly number[],lanes?:readonly(number[])[]|null){
+ const reversedLanes=lanes&&lanes.length?lanes.map(row=>[...row].reverse()):null;
+ return {peaks:[...peaks].reverse(),lanes:reversedLanes};
+}
 /** Mirrored peak envelope retains original bins (no random/synthetic waveform).
  *  lanes=1 占满高度；lanes=2 按上下两轨分区，每轨围绕自己的中线镜像，单声道不再冒充立体声。 */
 export function envelopePath(peaks:readonly number[],lanes=1,lane=0){

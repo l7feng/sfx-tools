@@ -1,9 +1,9 @@
-//! 外部程序的通用定位与启动：管理页的「外部程序」卡片（MUS Prompt / UCS 批量命名 / Audio Dedup）。
+//! 外部程序的通用定位与启动：管理页的「外部程序」卡片（UCS 批量命名 / Audio Dedup）。
 //!
 //! 与 dedup.rs 的分工：dedup 那条保留它自己的命令行契约探测（`--cli --version` 能拿到版本号），
 //! 这里只做「按文件名找 exe + 记住路径 + 启动」，不假设对方支持任何命令行参数。
 //!
-//! 查找顺序：① 记录（`%APPDATA%\sfx-tools\extapp\<文件名>.txt`）→ ② 受限遍历。
+//! 查找顺序：① 记录（`data\extapp\<文件名>.txt`，默认 `D:\Apps\sfxtools\data\extapp`）→ ② 受限遍历。
 //! 遍历仍有界：只扫少数常见安装根，深度 ≤4、节点 ≤4000，跳过链接、隐藏目录与系统目录。
 
 use serde::Serialize;
@@ -20,9 +20,9 @@ pub struct AppProbe {
     pub version: String,
 }
 
+/// 2026-12-15：外部程序路径记忆迁到存储布局的 `data\extapp`（旧记录首次启动自动复制过来）。
 fn record_dir() -> PathBuf {
-    let base = std::env::var("APPDATA").map(PathBuf::from).unwrap_or_else(|_| std::env::temp_dir());
-    base.join("sfx-tools").join("extapp")
+    crate::storage::data_dir().join("extapp")
 }
 
 /// 归档/备份目录里也可能留着旧构建的同名 exe；定位时直接跳过，避免把用户指到过期的程序。
@@ -232,15 +232,9 @@ mod tests {
     fn record_path_is_sanitized_and_absolute() {
         let p = record_path("UCS Namer.exe");
         assert!(p.is_absolute());
-        assert!(p.to_string_lossy().contains("sfx-tools"));
+        assert!(p.to_string_lossy().to_lowercase().contains("sfxtools"));
         assert!(!p.to_string_lossy().contains(' '));
-    }
-
-    #[test]
-    fn search_finds_mus_prompt_when_tools_root_exists() {
-        if !Path::new(r"D:\Ai-Files\Tools\Exe").is_dir() { return; }
-        let found = search_exe("MUS Prompt.exe");
-        assert!(found.is_some(), "受限遍历应该能在工具目录里找到 MUS Prompt.exe");
+        assert_eq!(p.parent().and_then(|v| v.file_name()).and_then(|v| v.to_str()), Some("extapp"));
     }
 
     #[test]

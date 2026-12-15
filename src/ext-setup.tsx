@@ -5,9 +5,9 @@ import {toolEntries,type ToolEntry} from './tool-navigation';
 import {locateApp} from './tools-window';
 import './ext-setup.css';
 
-/** 首次配置向导：把三个外部程序（MUS Prompt / UCS Namer / Audio Dedup）一次配好。
+/** 首次配置向导：把本机外部程序（UCS Namer / Audio Dedup 等）一次配好。
  *
- *  为什么要有这一屏：这三张卡片在「管理 › 扩展」里，但对新装机器来说，程序在哪、
+ *  为什么要有这一屏：这些卡片在「管理 › 扩展」里，但对新装机器来说，程序在哪、
  *  装没装都不确定。与其让用户在卡片上一个个试，不如开局一次说清，配完就不再打扰。
  *  跳过也不会破坏什么：卡片上仍能手动选一次并记住。 */
 const FLAG='sound-workbench-extapp-setup-v1';
@@ -34,7 +34,7 @@ export function ExtSetup({open,onClose,native}:{open:boolean;onClose:(done:boole
  const patch=(id:string,next:Partial<Row>)=>setRows(old=>old.map(row=>row.entry.id===id?{...row,...next}:row));
 
  const scanAll=async()=>{
-  setScanning(true);setFlash('正在自动查找三个程序…');
+  setScanning(true);setFlash(`正在自动查找 ${apps.length} 个程序…`);
   let hits=0;
   for(const entry of apps){
    patch(entry.id,{busy:true});
@@ -73,7 +73,7 @@ export function ExtSetup({open,onClose,native}:{open:boolean;onClose:(done:boole
  const found=rows.filter(row=>row.info).length;
  return <dialog ref={dialog} className="ext-setup" aria-label="扩展程序配置" onClose={()=>onClose(false)}>
   <header className="ext-setup-head">
-   <div><h1>先配一次，之后一键就用</h1><span>三个本机程序，配好之后在「管理 › 扩展」里单击启动，不用再找路径</span></div>
+   <div><h1>先配一次，之后一键就用</h1><span>{apps.length} 个本机程序，配好之后在「管理 › 扩展」里单击启动，不用再找路径</span></div>
    <button aria-label="关闭配置向导" onClick={()=>finish(false)}>×</button>
   </header>
   <div className="ext-setup-body">

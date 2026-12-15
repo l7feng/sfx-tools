@@ -6,10 +6,15 @@
  *  - 叶子目录（挂着素材、没有子层）：点就只是选中；
  *  - 点别的行：选中它，并把它展开（一次点击就能看到下一层）；
  *  - 点已选中的行：只收起/展开它自己，选中保持不变——避免连续点子目录时每点都抖一下。
+ *
+ * 2026-12-14 起有两个例外，都统一落成「只选中」：
+ *  - searching：搜索态下点目录应当退出搜索、直接显示该文件夹，不能因为「已选中」变成收起；
+ *  - filtering：目录筛选时树是强制展开的，收起不可见也没有意义，点哪行都只做选中。
  */
 export type TreeClickAction = 'select' | 'select-open' | 'toggle';
 
-export function treeClick(node: {hasChild: boolean; open: boolean; selected: boolean}): TreeClickAction {
+export function treeClick(node: {hasChild: boolean; open: boolean; selected: boolean; searching?: boolean; filtering?: boolean}): TreeClickAction {
+  if (node.searching || node.filtering) return 'select';
   if (!node.hasChild) return 'select';
   if (node.selected) return 'toggle';
   return node.open ? 'select' : 'select-open';

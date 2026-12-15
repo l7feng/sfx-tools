@@ -4,11 +4,13 @@ export type WorkspacePage='sound'|'music';
 export type Preferences={
  startPage:WorkspacePage;
  volume:number;
+ /** 2026-12-14 一次性迁移标记：旧存档首次加载时把音量抬到 80；之后用户手动调整保持。 */
+ volumeMigratedTo80:boolean;
  waveColor:'blue'|'white';
  rememberLayout:boolean;
  /** 搜索一种语言时同时命中中/英/日词表；公式与分类筛选不受影响。 */
  multilingualSearch:boolean;
- /** 搜索一并匹配 WAV/BWF 内嵌的 bext / iXML 字段；搜索栏「含元数据」按钮与设置页联动，改动写回偏好。关闭时只搜文件名。 */
+ /** 搜索一并匹配 WAV/BWF 内嵌的 bext / iXML 字段；搜索栏「含元数据」按钮与设置页联动，改动写回偏好。关闭时仍搜文件名与库内自定义标签，只排除内嵌元数据。 */
  metadataSearch:boolean;
  /** 列表小波形把整条音频压成一条单色包络（不分声道、峰值密度更低），并复用缓存减少重复解码。 */
  simpleWaveform:boolean;
@@ -27,7 +29,8 @@ export type Preferences={
  filterTemplates:MusicFilterTemplates;
 };
 export const defaultPreferences:Preferences={
- startPage:'sound',volume:15,waveColor:'blue',rememberLayout:true,
+ // 2026-12-14：试听音量缺省 80%。旧存档通过 volumeMigratedTo80 一次性迁移到 80；之后保留用户手动值。
+ startPage:'sound',volume:80,volumeMigratedTo80:false,waveColor:'blue',rememberLayout:true,
  multilingualSearch:false,metadataSearch:false,simpleWaveform:true,
  auditionOnSelect:false,replaySameFromStart:true,stopOnDragToDaw:true,outputDevice:'default',
  treeDensity:'compact',
@@ -43,7 +46,8 @@ export function safePreferences(raw:unknown):Preferences{
  return {
   // 0.1.30 起「音频工具」不再是顶级页面：旧存档里的 'tools' 一律回落到音效库。
   startPage:value.startPage==='music'?'music':'sound',
-  volume:typeof value.volume==='number'&&Number.isFinite(value.volume)?Math.max(0,Math.min(100,value.volume)):15,
+  volume:typeof value.volume==='number'&&Number.isFinite(value.volume)?Math.max(0,Math.min(100,value.volume)):80,
+  volumeMigratedTo80:value.volumeMigratedTo80===true,
   waveColor:value.waveColor==='white'?'white':'blue',
   rememberLayout:on('rememberLayout'),
   multilingualSearch:only('multilingualSearch'),
@@ -60,20 +64,33 @@ export function safePreferences(raw:unknown):Preferences{
   filterTemplates:safeMusicFilterTemplates(value.filterTemplates)
  };
 }
+const PREFERENCES_KEY='sound-workbench-preferences-v1';
+type PreferenceStorage={getItem:(key:string)=>string|null;setItem:(key:string,value:string)=>void};
+/** 2026-12-14：旧存档音量一次性迁移到 80。标记随偏好一起保存；已有标记后完全尊重用户手动值。 */
+export function migrateVolumeOnce(saved:Preferences):{preferences:Preferences;changed:boolean}{
+ if(saved.volumeMigratedTo80)return {preferences:saved,changed:false};
+ return {preferences:{...saved,volume:80,volumeMigratedTo80:true},changed:true};
+}
 /** 2026-12-10：搜索默认值改为「跨语言」「含元数据」都关闭。旧存档里这两个键被写成了 true，
  *  首次读到新开关标记时复位一次并写回；之后用户手动开启不会被覆盖。 */
 const SEARCH_DEFAULTS_KEY='sound-workbench-search-defaults-v2';
+/** 读偏好并执行一次性迁移；抽成纯函数以便用假存储测试“标记是否真的写回”。 */
+export function loadPreferences(storage:PreferenceStorage):Preferences{
+ try{
+  const raw:unknown=JSON.parse(storage.getItem(PREFERENCES_KEY)??'{}');
+  const saved=safePreferences(raw);
+  const searchReady=storage.getItem(SEARCH_DEFAULTS_KEY)==='1';
+  const base=searchReady?saved:{...saved,multilingualSearch:false,metadataSearch:false};
+  const {preferences:next,changed}=migrateVolumeOnce(base);
+  if(!searchReady||changed){
+   storage.setItem(PREFERENCES_KEY,JSON.stringify(next));
+   if(!searchReady)storage.setItem(SEARCH_DEFAULTS_KEY,'1');
+  }
+  return next;
+ }catch{return migrateVolumeOnce(safePreferences(null)).preferences;}
+}
 export function usePreferences(){
- const [preferences,setPreferences]=useState<Preferences>(()=>{
-  try{
-   const raw:unknown=JSON.parse(localStorage.getItem('sound-workbench-preferences-v1')??'{}');
-   const saved=safePreferences(raw);
-   if(localStorage.getItem(SEARCH_DEFAULTS_KEY)==='1')return saved;
-   const migrated={...saved,multilingualSearch:false,metadataSearch:false};
-   try{localStorage.setItem('sound-workbench-preferences-v1',JSON.stringify(migrated));localStorage.setItem(SEARCH_DEFAULTS_KEY,'1');}catch{/* 存储不可用时本次仍按新默认生效 */}
-   return migrated;
-  }catch{return safePreferences(null);}
- });
- useEffect(()=>{try{localStorage.setItem('sound-workbench-preferences-v1',JSON.stringify(preferences));}catch{/* 配置存储不可用不阻断当前操作 */}},[preferences]);
+ const [preferences,setPreferences]=useState<Preferences>(()=>loadPreferences(localStorage));
+ useEffect(()=>{try{localStorage.setItem(PREFERENCES_KEY,JSON.stringify(preferences));}catch{/* 配置存储不可用不阻断当前操作 */}},[preferences]);
  return {preferences,setPreferences};
 }

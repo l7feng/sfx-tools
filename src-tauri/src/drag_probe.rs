@@ -155,6 +155,30 @@ pub async fn catalog_drag_processed(app:tauri::AppHandle,window:tauri::Window,to
     #[cfg(not(windows))] {let _=(app,window,path);Err("素材拖出目前仅支持Windows。".into())}
 }
 
+/// 3B 拖拽导出：把当前波形选区渲染成应用临时目录里的片段 WAV，再把这份临时文件交给 OLE 拖出。
+/// 不弹导出窗口；选区无效或源素材变化时直接报错，不拖出任何文件。
+#[tauri::command]
+pub async fn audio_clip_drag_out(
+    app:tauri::AppHandle,
+    window:tauri::Window,
+    catalog:tauri::State<'_,crate::catalog::CatalogState>,
+    clips:tauri::State<'_,crate::audio_tools::ClipDragState>,
+    id:String,
+    start:f64,
+    end:f64,
+)->Result<String,String>{
+    let catalog=catalog.inner().clone();
+    let clips=clips.inner().clone();
+    let path=tauri::async_runtime::spawn_blocking(move||clips.prepare_path(&id,start,end,&catalog)).await.map_err(|e|e.to_string())??;
+    #[cfg(target_os = "windows")]
+    { windows::start(app, window, vec![path]).await }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (app, window, path);
+        Err("片段拖出目前仅支持Windows。".into())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::validated_sample;

@@ -37,7 +37,7 @@ fn target_path(conn:&Connection,id:Option<&str>,folder:Option<&str>)->Result<Pat
             let path=existing_path(folder)?;
             if !path.is_dir(){return Err("所选对象不是目录。".into());}
             // 目录树中的盘符/祖先是虚拟导航，不能视作磁盘操作授权。
-            let roots=conn.prepare("SELECT root FROM jobs UNION SELECT path FROM import_history").map_err(err)?.query_map([],|r|r.get::<_,String>(0)).map_err(err)?.collect::<Result<Vec<_>,_>>().map_err(err)?;
+            let roots=conn.prepare("SELECT root FROM jobs").map_err(err)?.query_map([],|r|r.get::<_,String>(0)).map_err(err)?.collect::<Result<Vec<_>,_>>().map_err(err)?;
             if !roots.iter().filter_map(|p|fs::canonicalize(p).ok()).any(|root|scoped(&path,&root)){
                 return Err("该目录只是导航祖先或未登记来源；请先添加该目录后再操作。".into());
             }Ok(path)
@@ -89,7 +89,6 @@ fn build_plan_on_conn(conn:&Connection,db:&Path,action:&str,id:Option<String>,fo
     if !["rename","move","mkdir","trash"].contains(&action){return Err("不支持该源文件操作。".into());}
     let path=target_path(conn,id.as_deref(),folder.as_deref())?;protect(&path,db)?;
     if action=="mkdir"&&!path.is_dir(){return Err("只能在文件夹中新建子文件夹。".into());}
-    if action=="trash"&&!path.is_dir(){return Err("磁盘删除仅限明确选择的整个目录；文件菜单只提供出库。".into());}
     let destination=match action{
         "rename"|"mkdir"=>{
             let name=leaf_name(value.as_deref().ok_or("请输入名称。")?)?;
@@ -133,7 +132,7 @@ fn build_plan_on_conn(conn:&Connection,db:&Path,action:&str,id:Option<String>,fo
     }
     if let Some(target)=&destination{hash.update(path_string(target)?.as_bytes());}
     let fingerprint=format!("{:x}",hash.finalize());
-    let warning=if action=="trash"{"整个磁盘文件夹及未入库文件将移入回收站，同时清除两库索引、收藏、标签、备注、历史及播放列表关联。不能使用系统回收站时停止，不永久删除。"}else if action=="mkdir"{"将在原磁盘位置创建空子文件夹。"}else{"会修改真实磁盘位置并更新两库全部引用，保留素材ID、收藏、标签与播放列表；不覆盖目标。"}.into();
+    let warning=if action=="trash"&&path.is_file(){"文件将移入系统回收站（不永久删除），同时清除两库中的素材索引、收藏、标签、备注、历史及播放列表关联。不能使用系统回收站时停止。"}else if action=="trash"{"整个磁盘文件夹及未入库文件将移入回收站，同时清除两库索引、收藏、标签、备注、历史及播放列表关联。不能使用系统回收站时停止，不永久删除。"}else if action=="mkdir"{"将在原磁盘位置创建空子文件夹。"}else{"会修改真实磁盘位置并更新两库全部引用，保留素材ID、收藏、标签与播放列表；不覆盖目标。"}.into();
     let preview=SourcePreview{token:Uuid::new_v4().to_string(),action:action.into(),path:path_string(&path)?,destination:destination.as_deref().map(path_string).transpose()?,files,bytes,catalog_items:rows.len() as u64,unindexed_files:files.saturating_sub(rows.len() as u64),warning};
     Ok(Plan{db:db.into(),action:action.into(),id,folder,value,library:library.into(),fingerprint,preview,created:Instant::now()})
 }
@@ -146,7 +145,7 @@ fn update_paths(conn:&Connection,old:&Path,new:&Path,rows:&[(String,String)])->R
         let next=remap(Path::new(path),old,new)?;let next=path_string(&next)?;let name=Path::new(&next).file_name().and_then(|s|s.to_str()).ok_or("名称无效")?;
         conn.execute("UPDATE assets SET path=?1,path_key=?1,name=?2 WHERE id=?3",params![next,name,id]).map_err(err)?;
     }
-    for (table,column) in [("import_history","path"),("pinned_paths","path"),("catalog_directories","path"),("jobs","root")]{
+    for (table,column) in [("pinned_paths","path"),("catalog_directories","path"),("jobs","root")]{
         let present:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",[table],|r|r.get(0)).map_err(err)?;
         if !present{continue;}
         let values=conn.prepare(&format!("SELECT DISTINCT {column} FROM {table}")).map_err(err)?.query_map([],|r|r.get::<_,String>(0)).map_err(err)?.collect::<Result<Vec<_>,_>>().map_err(err)?;
@@ -171,11 +170,12 @@ fn commit(db:&Path,token:&str)->Result<SourceResult,String>{
     }
     if plan.action=="trash"{
         for (id,_) in &rows{tx.execute("DELETE FROM assets WHERE id=?1",[id]).map_err(err)?;}
-        // 删除常用/最近路径引用；历史任务保留便于审计，不把任务当文件恢复副本。
-        for table in ["pinned_paths","import_history","catalog_directories"]{let sql=format!("DELETE FROM {table} WHERE path=?1 OR substr(path,1,?2)=?3");let prefix=format!("{}{}",path_string(path)?,std::path::MAIN_SEPARATOR);tx.execute(&sql,params![path_string(path)?,prefix.chars().count(),prefix]).map_err(err)?;}
+        // 删除常用路径引用；历史任务保留便于审计，不把任务当文件恢复副本。
+        for table in ["pinned_paths","catalog_directories"]{let sql=format!("DELETE FROM {table} WHERE path=?1 OR substr(path,1,?2)=?3");let prefix=format!("{}{}",path_string(path)?,std::path::MAIN_SEPARATOR);tx.execute(&sql,params![path_string(path)?,prefix.chars().count(),prefix]).map_err(err)?;}
+        let was_dir=path.is_dir();
         recycle(path)?;
-        tx.commit().map_err(|e|format!("目录已交系统回收站，但索引提交失败：{e}。请刷新并检查失联记录。"))?;
-        return Ok(SourceResult{message:"整个目录已移入系统回收站，已清除相应素材关联。".into(),path:None});
+        tx.commit().map_err(|e|format!("已交系统回收站，但索引提交失败：{e}。请刷新并检查失联记录。"))?;
+        return Ok(SourceResult{message:if was_dir{"整个目录已移入系统回收站，已清除相应素材关联。"}else{"文件已移入系统回收站，已清除相应素材关联。"}.into(),path:None});
     }
     let target=destination.ok_or("没有目标路径")?;
     update_paths(&tx,path,target,&rows)?;
@@ -191,7 +191,7 @@ pub async fn source_commit(token:String,state:tauri::State<'_,CatalogState>)->Re
 #[tauri::command]
 pub async fn source_reveal(id:Option<String>,folder:Option<String>,state:tauri::State<'_,CatalogState>)->Result<(),String>{
     let db=state.database_path();let path=tauri::async_runtime::spawn_blocking(move||target_path(&connection(&db)?,id.as_deref(),folder.as_deref())).await.map_err(err)??;
-    std::process::Command::new("explorer.exe").arg(format!("/select,{}",visible(&path))).spawn().map_err(err)?;Ok(())
+    crate::desktop::reveal_path(&path)
 }
 fn visible(path:&Path)->String{let value=path.display().to_string();if let Some(rest)=value.strip_prefix(r"\\?\UNC\"){format!(r"\\{rest}")}else{value.trim_start_matches(r"\\?\").into()}}
 fn rename_without_replace(from:&Path,to:&Path)->Result<(),String>{
@@ -268,12 +268,23 @@ mod tests{
     impl Fixture{
         fn new()->Self{
             let root=std::env::temp_dir().join(format!("sound-workbench-source-{}",Uuid::new_v4()));fs::create_dir_all(root.join("audio")).unwrap();let root=fs::canonicalize(root).unwrap();let db=root.join("catalog.sqlite");let audio=root.join("audio");
-            let state=CatalogState::new(db.clone()).unwrap();let source=audio.join("音效.wav");fs::write(&source,b"test audio bytes, not actually played").unwrap();let conn=connection(&db).unwrap();let mut job=ImportJob::default();record_file(&conn,&source,"WAV",&mut job).unwrap();remember_path(&db,&path_string(&audio).unwrap()).unwrap();
+            let state=CatalogState::new(db.clone()).unwrap();let source=audio.join("音效.wav");fs::write(&source,b"test audio bytes, not actually played").unwrap();let conn=connection(&db).unwrap();let mut job=ImportJob::default();record_file(&conn,&source,"WAV",&mut job).unwrap();conn.execute("INSERT INTO jobs(id,root,status,created,changed) VALUES('fixture-import',?1,'completed','0','0')",[path_string(&audio).unwrap()]).unwrap();
             let id=conn.query_row("SELECT id FROM assets",[],|r|r.get(0)).unwrap();Self{root,db,audio,id,state:Some(state)}
         }
         fn folder(&self)->String{path_string(&self.audio).unwrap()}
     }
     impl Drop for Fixture{fn drop(&mut self){self.state.take();let _=fs::remove_dir_all(&self.root);}}
+    #[test]
+    fn source_file_trash_preview_targets_the_single_file_only(){
+        let f=Fixture::new();
+        let p=preview(&f.db,"trash",Some(f.id.clone()),None,None,"sound").unwrap();
+        assert_eq!(p.files,1);assert_eq!(p.catalog_items,1);assert_eq!(p.unindexed_files,0);
+        assert_eq!(p.path,path_string(&f.audio.join("音效.wav")).unwrap());
+        assert!(p.warning.contains("回收站")&&p.warning.contains("文件"));
+        // 预览不碰磁盘；确认前的快照仍以单个文件为边界。
+        assert!(f.audio.join("音效.wav").exists());
+        assert!(preview(&f.db,"trash",None,Some(f.folder()),None,"sound").is_ok());
+    }
     #[test]
     fn source_file_rename_preserves_id_annotations_and_bytes(){
         let f=Fixture::new();let conn=connection(&f.db).unwrap();set_favorite(&f.db,&f.id,true).unwrap();set_tags(&f.db,&f.id,vec!["保留".into()]).unwrap();let before=fs::read(f.audio.join("音效.wav")).unwrap();
@@ -283,12 +294,13 @@ mod tests{
         assert_eq!(id,f.id);assert_eq!(name,"新名.wav");assert!(favorite);assert!(tags.contains("保留"));assert!(commit(&f.db,&p.token).is_err());
     }
     #[test]
-    fn source_folder_move_updates_descendants_pins_history_and_empty_directories(){
+    fn source_folder_move_updates_descendants_pins_jobs_and_empty_directories(){
         let f=Fixture::new();let conn=connection(&f.db).unwrap();let nested=f.audio.join("子目录");fs::create_dir(&nested).unwrap();let source=nested.join("二.wav");fs::write(&source,b"second sound").unwrap();record_file(&conn,&source,"WAV",&mut ImportJob::default()).unwrap();
         let empty=f.audio.join("空目录");fs::create_dir(&empty).unwrap();conn.execute("INSERT INTO catalog_directories(path,library) VALUES(?1,'music')",[path_string(&empty).unwrap()]).unwrap();conn.execute("INSERT INTO pinned_paths(library,path,created) VALUES('sound',?1,'0')",[f.folder()]).unwrap();let parent=f.root.join("目标");fs::create_dir(&parent).unwrap();
         let p=preview(&f.db,"move",None,Some(f.folder()),Some(path_string(&parent).unwrap()),"sound").unwrap();assert_eq!(p.files,2);commit(&f.db,&p.token).unwrap();let moved=parent.join("audio");assert!(!f.audio.exists());assert!(moved.join("子目录/二.wav").exists());assert_eq!(fs::read(moved.join("音效.wav")).unwrap(),b"test audio bytes, not actually played");
         assert_eq!(conn.query_row("SELECT path FROM assets WHERE id=?1",[&f.id],|r|r.get::<_,String>(0)).unwrap(),path_string(&moved.join("音效.wav")).unwrap());
-        for table in ["pinned_paths","import_history","catalog_directories"]{let path=conn.query_row(&format!("SELECT path FROM {table} LIMIT 1"),[],|r|r.get::<_,String>(0)).unwrap();assert!(Path::new(&path).starts_with(&moved),"{table}");}
+        for table in ["pinned_paths","catalog_directories"]{let path=conn.query_row(&format!("SELECT path FROM {table} LIMIT 1"),[],|r|r.get::<_,String>(0)).unwrap();assert!(Path::new(&path).starts_with(&moved),"{table}");}
+        let job_root=conn.query_row("SELECT root FROM jobs LIMIT 1",[],|r|r.get::<_,String>(0)).unwrap();assert!(Path::new(&job_root).starts_with(&moved),"jobs");
     }
     #[test]
     fn source_preview_rejects_changed_source_and_conflicting_destination_without_overwrite(){

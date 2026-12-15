@@ -1,287 +1,237 @@
 # SFX Tools（音效与音乐素材工作台）
 
-当前同步 0.1.59 开发源码（版本以 package.json / Cargo.toml / tauri.conf.json 三处为准），仅用于私有开发。成品区入口：`D:/Ai-Files/Tools/Exe/07-SFX Tools（音效管理）/sfx-tools-v0.1.59/SFX Tools.exe`（release/no-bundle，非安装包，19,269,632 字节）。源码构建与验证入口见下文；2026-12-06 已建立本地 Git 基线，构建缓存、模型与用户数据不入库。
+> 面向音效与音乐素材的 Windows 本地工作台：按原路径索引本地素材，提供搜索筛选、波形试听与片段拖出、标签/收藏/播放列表、BPM/调性估算、音频工具与收藏导出；不搬移、不改写源音频。
 
-音效管理软件独立重写，开发代号。当前版本已含插件工作区（AAF／PT 叠层／PT Bouncer）、Audio Dedup 接入、BPM／调性分析与账号窗口；实际验证与当前状态以知识库Documentation为准，下文旧阶段内容保留为历史记录。
+当前版本：`0.2.3`（以 `package.json`、`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json` 三处为准） · 技术栈：Tauri 2 + React 19 + TypeScript + Rust · 数据全部保存在本机 SQLite，无需额外数据库服务。
 
-计划与唯一进度：D:/1-个人知识库_Vault/5-领域-A/06-软件制作/54-音效管理软件/02-音效管理软件重写/Documentation.md。
+![SFX Tools 主界面](docs/images/main-window.png)
 
-验证工程不扫描用户音效库、不修改素材源。测试使用生成的合成样本；S1.0合成音与普通拖出已有人工反馈及散列核验，不代表产品音频链完成。
+## 功能特性
 
-## 公司电脑验证入口
+### 素材库与检索
 
-运行 `powershell -ExecutionPolicy Bypass -File ./verify.ps1 -Action check` 检查；`-Action build` 构建不打包的调试程序；`-Action dev` 启动原生窗口。Rust安装必须先完成。脚本仅为当前公司电脑环境指定D盘工具链，不代表其他设备已配置。
+- **音效库 / 音乐库双库**：以「原路径引用」方式登记本地文件夹，不移动、不改写源音频；支持把文件夹拖入窗口、原生选择文件夹或粘贴路径导入。
+- **目录与维护**：左侧原路径目录树、常用路径置顶与颜色标记、重扫（自动清理确认已消失的记录）、失联重定位、隐藏不可用素材。
+- **音频格式**：WAV、AIFF（AIF）、FLAC、MP3、M4A（AAC）。
+- **搜索**：关键词匹配文件名、路径与库内标签；可开关「跨语言」（本地静态中/英/日/韩词表，输一种语言同时命中其他写法）与「含元数据」（把 WAV/BWF 的 `bext`/`iXML` 文本纳入检索，需在 0.1.21 之前建立的旧库重扫一次补齐索引）。
+- **筛选与排序**：格式、名称/时长/采样率升降序；音乐库额外提供「曲风 / 情绪 / 用途场景 / 乐器 / 人声 / BPM / 调性 / 时长」维度筛选（多选取交集，预置值可在设置里编辑），以及音乐库专属的 BPM、调性列。
 
-`build/s1-samples/` 是FFmpeg生成的0.5秒合成音，包含WAV PCM16、AIFF PCM16、FLAC和MP3，未使用用户素材；不进入Git。该目录存在不代表解码或真实播放已通过。全部实际验收记录仍以知识库Documentation为准。
+### 列表、标签与定位
 
-## Rust就绪前的验证
+- **可配置列表**：默认列序为 `# / 收藏 / 波形 / 文件名 / 分类 / 时长 / …`（收藏列排在波形列之前）；列显示/隐藏、拖拽表头调整顺序、箭头微调、列宽调整与布局持久化均可在列设置中完成，也可直接拖动表头重排。
+- **旧列布局迁移**：升级后，如果本地保存的列序仍是旧版默认列序（波形在收藏前），会一次性迁移到新默认列序；用户自定义过的列序、列宽和隐藏列保持不变，重复加载不会反复改写。
+- **标签列**：5 库内自定义标签列（「标签」）默认隐藏，可在列设置中勾选显示；兼容旧存档升级（已开启过的保持开启，否则默认隐藏）。
+- **列内标签与元数据**：自定义标签、分类、收藏与分组、播放列表、试听历史（最近 100 条）保存在本机 SQLite；标签只写入素材库，不改写音频文件元数据。WAV/BWF 的 `bext`（描述、制作者、参考号、日期时间、timeReference）与 `iXML`（PROJECT/SCENE/TAKE/TAPE/NOTE 及 `SW_` 私有字段）可在详情面板读写，写回采用同目录临时文件 + 回读校验 + 原子替换，仅替换 `bext`/`iXML`，其余 chunk 原样复制。
+- **在资源管理器中定位**：工具栏「打开位置」、Alt+Enter、素材右键菜单、详情面板「在资源管理器中显示」及文件夹右键菜单均走同一条路径定位逻辑（`reveal_path`）——优先调用 Windows Shell（`SHOpenFolderAndSelectItems`）在资源管理器中打开文件夹并选中目标（文件或文件夹），复用已打开的窗口并滚动到目标，失败时回退到 `explorer.exe /select,"<完整路径>"`。任务抽屉「打开目录」与设置页「打开缓存目录 / 备份文件夹」只打开目录本身（`open_folder`）。
 
-- `powershell -ExecutionPolicy Bypass -File ./tools/generate-fixtures.ps1`：生成缺失合成样本，核验已有样本，不覆盖；包含四种格式和5秒长WAV。
-- `node --experimental-strip-types --test tests/probe-session.test.mjs`：运行前端状态与防重入测试，使用模拟IPC，不代表真实Rust或声卡结果。
-- `npm run build`：检查TypeScript并构建验证窗口。
+### 播放、波形与片段拖出
 
-原生测试使用`verify.ps1 -Action test`。脚本通过进程级RUSTUP_TOOLCHAIN复用实际安装的stable，但必须严格匹配1.99.1及MSVC host；不匹配即停止，且禁用自动安装。项目rust-toolchain.toml保留预期版本，不宣称其他机器已配置。
+- **真实波形**：列表小波形 + 底部完整波形（全长峰值，可按声道分轨显示 L/R；设置里可选「简化小波形」以加快列表渲染）；波形视图支持峰值、峰值+RMS、频谱图、频谱+波形、按频率着色。列表小波形与底部波形优先读取 `D:\Apps\sfxtools\waveforms\` 持久缓存；前台最多 3 路并行解码，启动后后台预热音效库前 60 条、素材库翻页前预热当前页，后台预热在前台请求到来时主动让路；详情底部小波形复用简化缓存。
+- **试听与选区**：列表小波形点击从该位置试听；当前素材正在播放或暂停时再次点击同一行小波形即停止，点击其他行小波形切换试听；底部完整波形单击定位播放头（播放中即时跳转，暂停时定位并保持暂停；停止或播完后单击先定位并标为「已暂停」，再按播放/空格从该位置开始；停止/结束后直接播放从头部开始），Space 播放/暂停，支持循环、进度定位、音量调节（默认 80%，旧偏好通过一次性标记 `volumeMigratedTo80` 迁移到 80%，不直接改 WebView 存储字节）；变速与音量滑杆可 Ctrl+左击复位。在完整波形上左键拖选片段，两端手柄可调整或交换；框选后单击波形其他区域取消选区并定位播放头；「试听当前选区」「导出当前选区」在波形右键菜单中，导出当前选区 WAV 不覆盖同名文件。
+- **3B 选区拖出**：普通左键拖选建立选区；在选区内按住 Ctrl 并用左键拖拽，可直接拖出后台预渲染的选区临时片段 WAV（存 `clips\clip-drag-v1`，24 小时过期清理；不弹窗、不是原文件；拖入 DAW 后不能回扩到选区外）。
+- **拖出到 DAW**：列表行（支持多选）、选区临时片段、底部音频工具「处理结果」均可直接拖出；从 Pro Tools 等外部程序切回时的第一次点击由低级鼠标钩子提前激活窗口，避免「第一下只能激活、拖不出素材」。单选激活素材时列表行拖出的是对应处理结果，多选或其他素材仍拖原文件。
+- **底部音频工具**：反转、单声道分离、距离、效果器、叠层、变速；统一「处理结果」通道把反转 / 单声道分离 / 距离 / 效果器 / 变速的产物记入激活态，结果条或设置面板直接提供「拖到 DAW」，不弹导出窗口、不改原文件、不覆盖同名。反转点击后波形立即按反转时间轴镜像显示（再次点击取消）；单声道分离可在结果条切换左/右声道；距离/效果器/变速按面板设置生成后直接拖出；叠层仍走独立渲染/导出。
 
-真实验收步骤与唯一当前进度均以知识库项目`Documentation.md`为准；库外验收证据已随 2026-12-06 清理删除，需要时重跑测试生成。
+### 收藏、播放列表与收藏导出
 
-## S1.1界面样稿
+- **收藏与分组**：收藏可分组（侧栏收藏页按「全部收藏 / 未分组 / 分组」浏览）；播放列表可新建、加入与筛选；试听历史保留最近 100 条。
+- **导出到文件夹 / 更新导出**：收藏页顶部提供「导出到文件夹」（首次选择目标文件夹）与之后的「更新导出」增量更新，「更换文件夹…」切换目标。每个收藏范围分别记住目标文件夹与导出清单。
+- **导出范围与口径**：范围是当前收藏范围（全部收藏 / 未分组 / 某个分组）下的全部素材，与分页、临时搜索、格式或时长筛选无关；**只增不删**——不会删除目标文件夹里已有的文件，已移出收藏范围的旧导出只统计不清理。
+- **增量判定**：以「源文件大小+修改时间与上次清单一致」且「目标副本大小+修改时间仍等于上次导出结果」为依据：
+  1. 清单无记录 → 新增；
+  2. 记录的文件在目标处缺失 → 按记录名补回；
+  3. 目标仍是上次写出的完整副本 → 源未变则跳过，源已变化则原子替换我们自己的副本；
+  4. 目标位置被其他文件/文件夹占用，或副本被外部改动 → 不覆盖，自动另存为 `名称 (2)`、`名称 (3)`… 并更新清单。
+- **导出前校验**：源素材状态不可用或源文件大小/修改时间与库记录不一致时跳过该条并给出说明；写入过程中先写临时文件再落盘，失败不留下半成品。
 
-在工程运行 `npm run dev`，浏览器打开 `http://127.0.0.1:5173/`。保留 `?probe` 为S1.0验证页面；浏览器不提供Tauri原生命令，需要在原生壳内使用。
+### 音乐库与管理工具
 
-12条内置演示素材支持分类、搜索、格式筛选、排序、收藏、详情折叠及模拟播放进度。不会读取磁盘、播放音频或写入收藏；刷新重置。添加素材库采用“选择演示目录→预览→完成演示”，选择变化使预览失效。
+- **BPM / 调性估算**：导入音乐库后后台排队估算（自写 FFT + 自相关 + Krumhansl 模板，无第三方模型依赖）；无稳定拍点返回「—」不硬凑，调性为候选并提示人工复核；人工填写的 `BPM:` / `调性:` 标签优先于算法结果。历史素材可在「管理 › 库维护」补齐分析。
+- **管理窗口**：`UCS 分类建议`（推断 CatID 与子类，逐条确认后写入标签，不改名）、`重复素材`（SHA256 字节相同或波形与时长一致的重复项，只合并目录记录，不动源文件）、`叠层编排`（单次最多 12 层，渲染 48kHz/双声道/PCM16 WAV）、`库维护`、`批量导出与转换`（原文件副本导出、SoXR 重采样、atempo 保调变速，依赖本机 FFmpeg，输出 PCM24 WAV，默认不覆盖同名文件）、`音频信息`、外部程序入口（`UCS Namer`、`Audio Dedup`，首次启动可配置路径或自动查找，SFX Tools 只负责定位/启动）。
+- **设置与备份**：深/浅色主题与强调色、波形配色、启动页、目录树行高、布局记忆；输出设备与试听行为；搜索默认开关与音乐筛选模板；「存储与缓存」页按 `D:\Apps\sfxtools\` 五子目录（`app / data / library / waveforms / clips`）展示并允许随时更改 `data / library / waveforms / clips` 路径（选择路径 / 重置为默认 / 打开当前目录，保存后下次启动生效）；波形图缓存开关、分组统计、清空与预生成（缓存上限按变体分配：简化小波形 16,384 条/128 MB、完整列表波形 1,024 条/64 MB、底部完整波形 512 条/128 MB、频谱/RMS 分析 256 条/128 MB，均可由开关关闭）；临时文件清理（只清白名单可再生产物）；数据备份（`VACUUM INTO` 一致性快照 + SHA256 + `integrity_check` + manifest + `settings.json` 界面设置快照）。
 
-本轮没有重建或替换此前S1.0 EXE；当前样稿交付为Vite页面。`node --experimental-strip-types --test tests/demo-data.test.mjs tests/probe-session.test.mjs`检查过滤、时间边界及既有探针状态逻辑。自动浏览器访问未获授权，视觉和真实点击尚待人类验收。
-## S1.2真实目录
+## 界面截图
 
-启动 `src-tauri/target/debug/sound-workbench.exe`。原生主入口提供SQLite目录与后台扫描；浏览器默认仍显示演示样稿。`?catalog`是目录页，`?demo`是样稿，`?probe`保留技术探针。SQLite内嵌编译，无需另装服务。
+> 截图使用为文档生成的合成演示素材库并在隔离数据目录下拍摄（1440×940 默认窗口、深色主题），不包含真实用户素材。主界面见顶部。
 
-添加素材库：粘贴绝对文件夹路径，检查目录后启动。目录分页100条，筛选仅当前页。任务面板支持取消、继续与重新扫描；重扫收尾会清掉确认已消失的素材与死目录（0.1.55）；不修改源音频、不跟随目录联接。数据库由Tauri app_local_data_dir提供，应用标识local.sfxtools.desktop，首次启动创建catalog.sqlite；同库只允许一个进程。元数据未知时长按未知显示，播放器本阶段未接入。
+| 搜索与筛选 | 波形选区 |
+| --- | --- |
+| ![跨语言搜索](docs/images/search-cross-language.png) 打开「跨语言」后搜索 `rain`，命中中文命名的「轻柔雨声 / 雨滴近景」 | ![波形选区](docs/images/waveform-selection.png) 完整波形上拖选片段，弹出片段栏与 Ctrl+左键拖出临时 WAV 提示 |
+| **列设置** | **标签列** |
+| ![列设置](docs/images/column-settings.png) 列显示/隐藏、上下微调与恢复默认；「标签」列默认关闭，可在此开启 | ![标签列](docs/images/tags-column.png) 开启「标签」列后，列表直接显示每条素材的库内标签 |
+| **收藏与导出** | **音乐库** |
+| ![收藏与导出](docs/images/favorites-export.png) 收藏分组筛选与「导出到文件夹 / 更新导出」条，示例完成一次增量导出（新增 8） | ![音乐库](docs/images/music-library.png) 音乐库的 BPM/调性列、维度筛选条与音乐标签详情 |
+| **设置** | **管理窗口** |
+| ![设置](docs/images/settings.png) 设置窗口：显示与布局 / 音频试听 / 音效库 / 音乐库 / 存储与缓存 / 数据备份 / 模块开关 / 账号 / 关于 | ![管理窗口](docs/images/tools-overview.png) 「管理」窗口：库工具、制作转换与扩展外部程序入口 |
 
-12项前端逻辑测试与16个Rust用例分别通过；原生调试构建通过。测试证据build/s1.2-validation。万条测试为46字节合成WAV，不代表真实库吞吐。新版窗口及IPC仍待用户手动验收，知识库08提供步骤。
-## 导入体验增强
+## 使用方式
 
-支持把单个文件夹拖到原生窗口、原生选择文件夹、手动输入；均检查目录后再导入。最近12条有效路径保存在本机数据库，重启保留，取消或无效路径不写入历史。左侧原路径文件树来自已登记记录，点击目录查看该子树，全部素材取消范围；树不会改动磁盘目录。
+### 稳定版（免安装单文件）
 
-本轮按用户要求清空正式库2187条素材索引和3条任务，音频仍在原位。新版13项前端测试、19项Rust测试及构建通过；原生选择器、真实拖入和树操作仍待人工验收。知识项目09说明SoundSeeker静态模块依据及下一批改进，未声称实测原产品UI。
-
-## 0.1.1顶栏与波形
-
-音效库、音乐库、音频工具在顶栏切换；素材位置是原路径筛选。音乐库可添加文件夹或接收音效库所选引用，源音频不移动，相同文件共用ID与标注。工具页的AI/PT检索与预览作用于所有登记素材。
-
-设置支持密度、启动页、默认音量、配色与布局记忆。四边折叠保留恢复按钮；列表小波形悬停显示时间，点击或Enter按位置试听，左右键预选位置。波形是真实峰值连续包络，最多前60秒，不是完整频谱。
-
-按人类当前约定，只运行 `verify.ps1 -Action build` 更新 `src-tauri/target/debug/sound-workbench.exe`（debug/no-bundle）；未明确要求时不生成安装包。PT实际工程导入测试最后进行。
-
-
-## 0.1.2右键菜单与导航
-
-文件夹与素材支持右键菜单（列表也可Shift+F10）；收藏、标签、试听历史、播放列表与常用路径按库持久化。搜索有输入时默认覆盖当前库全部位置，可在搜索栏旁切回当前文件夹；清空搜索恢复原目录。
-
-新建空子文件夹会登记并显示。实际改名/同盘移动先预览，再确认；保留UUID和标注，目标存在时拒绝覆盖。出库移除两库中的实体与关联，保留磁盘；磁盘目录回收包含未入库文件，不能回收时停止，当前仅支持本地固定NTFS卷。
-
-相似入口当前是文本语义检索。叠层/散布可保存可编辑时间轴编排，尚无混音试听和渲染。实际回收站、桌面交互与新菜单听审留人类验收；Agent只用专用临时目录验证非删除磁盘操作。
-
-
-## 0.1.3叠层混音渲染
-
-音频工具页的叠层可渲染为48kHz/双声道/PCM16 WAV，完成后显式试听或选择目录导出；不自动播放、不改源文件、不自动入库、不覆盖已有导出。支持≤48kHz单/双声道输入，最多200片段、32同时重叠、60分钟；高采样率和多声道明确拒绝，带限重采样留后续。
-
-后台任务有进度和取消，修改编排后旧结果标为过期；会话内按任务ID绑定受控缓存并核验源及输出身份。缓存限制1.5GiB、保留当前会话成功结果供试听；超限停止，需停止试听并关闭应用后清理缓存。关闭应用不保存任务状态，下次需重新渲染，已导出WAV保留。
-
-界面/听审与真实导出由人类验收；离线测试不操作声卡或真实素材。
-
-
-## 0.1.4紧凑导航与列设置
-
-左侧七个入口改为紧凑按钮，标签/播放列表/常用路径按需浮出选择，路径树单独占据剩余高度滚动。可在浮出列表中筛选，常用路径仍支持右键菜单。
-
-在列表表头右键（或聚焦表头后Shift+F10）打开列设置，勾选显示/隐藏、上下移动调整从左到右的顺序。默认显示素材名称/波形试听/时长/格式，采样率和状态可开启；至少保留一列。宽度按字段身份保存，重排不交换数据或宽度；恢复默认列不重置其他面板。遵守设置中的布局记忆开关。
-
-
-## 0.1.5底部音频工具与完整波形
-
-播放器下方新增反转、单声道合并/拆分、距离、效果器、叠层与变速。叠层打开已有编排页，其余工具生成独立受控WAV后显式试听/导出，原文件不改；距离是电平/低通近似，效果器为内置增益/低通/高通/单次回声，变速随速变调，不声称保调或外部插件宿主。
-
-底部选中素材先显示快速预览，同时后台完整分析，完成后用全长概览替换，可跨60秒定位；列表小波形保留前段以避免整页扫描长音频。完整峰值流式聚合至最多8192点，有进度、取消、源身份及有界磁盘缓存；概览不是样本级编辑。播放器位置来自真实后端，RAF插值只平滑显示，不触发播放，失联最多前进0.5秒。
-
-音频处理限原素材10分钟、192kHz单/双声道；速度.5–2倍，回声保留一次延迟尾音，慢速可使输出长于10分钟。保持原采样率PCM16（变速调整输出rate），缓存1.5GiB；完整波形不受该处理时长限制。详细原软件静态依据与验收见知识库20计划。
-
-## 0.1.6多阶段框架
-
-“音频工具”页新增真实声学特征索引/以声搜声、模型完整性核验登记、UCS元数据词项建议、SHA256完全重复候选、批量副本导出、SoXR重采样、atempo保调变速与插件文件候选扫描。先在素材库选择条目，再进入工具页；原文件不改，目标文件不覆盖。转换依赖本机独立FFmpeg，构建时记录检测到的路径，也可通过SOUND_WORKBENCH_FFMPEG显式指定；不是EXE自带运行时。新转换入口输出PCM24 WAV，旧底部工具的PCM16/声道限制保持原实现。
-
-底部播放器可切换峰值、峰值+RMS、频谱、频谱+波形、按频率着色。频谱使用最多256个真实时间窗、64个对数频带的概览，可能漏掉窗间短瞬态；不是密集频谱编辑器。声学索引最多读取前30秒/200万帧，不等于音频语义理解。音频-文本模型推理、模型下载队列、AAF/OMF解析和插件宿主尚未实现；界面明确区分不可用能力。
-
-账号/双设备/模拟订单与退款、签名离线凭证仅为本地开发框架，服务须手动启动，流程见[本地开发说明](tools/license-dev-service.md)。不真实收费，基础素材读取与导出不锁定。中文语义评测脚手架`tools/evaluate-audio-retrieval.py`尚待真实标注/模型结果，未运行时不填命中率。
-
-本批验证：39项前端、16项Python、117项Rust通过；单独真实FFmpeg转换测试通过，默认忽略的其余4项真实环境测试仍未执行。GUI/听审、PT实际写入、真实万条/十万条与正式发布后置。只更新debug EXE，不生成安装包；verify.ps1构建前按已授权范围核对路径并结束本工程进程。
-
-## 0.1.7工具入口复盘
-
-点击顶端“音频工具”始终回到十分类总览，并清除工具搜索，不再因曾打开叠层而只剩叠层模块。搜索只筛选分类入口，不会卸载已打开的面板或中断任务。工具页显示当前库、选择条数和单条名称，可返回同库保留选择与分页。
-
-素材列表上方新增“以声搜声”“UCS建议”“导出 / 转换”，素材右键“查找相似音效”直达声学搜声；设置新增“模型与账号”直达入口。分类打开后展开对应操作；无选择/超过500条、无声学索引、非法保调倍速会给出使用条件。账号入口直接展开开发配置，不会自动启动服务或真实收费。
-
-本批44项前端测试（含离线组件静态渲染）及debug/no-bundle构建通过；没有修改原生处理算法、用户素材或安装包。浏览器验收受既有权限阻止，未把自动组件检查当成真实GUI通过。音频语义推理/模型下载、AAF/OMF解析、外部插件宿主和生产支付仍按上版记录待开发。
-
-
-## 0.1.9同页工具与分类
-
-底部六工具在当前播放器上方非模态展开，叠层同页，不再跳工具页；仍先生成派生结果再显式试听/导出。目录右键“设为常用并置顶”，树顶部显示常用入口。音乐库展开“音乐分类标签”，按流派/情绪/用途/乐器添加或筛选，支持自定义，原标签保留。
-
-音频工具页只保留第三期制作转换、插件/AAF-OMF状态和PT预览；其余通过顶栏“检索 / 管理”“账号”和设置进入库内面板。邮箱登录/注册已分离，真实邮件验证尚未配置。49项前端与debug构建通过，GUI/听审未实测；桌面快捷方式指向0.1.9，工具出口0.1.8包未重打。
-
-## 0.1.10 模型下载队列与音频-文本契约适配
-
-按21号计划下一批顺序推进二期本地AI线，不把人类操作/真实万条/十万条/PT实测作为编码前置。
-
-- 新增可恢复模型下载：Range 4MiB分块、`.part`断点续传、SHA256/长度校验、原子落盘、单任务互斥、取消、主机白名单与相对路径安全；预置 E5/CLAP 固定 revision 清单，并生成 `model-manifest.json`。Tauri命令 model_download_list/start/status/cancel。
-- 新增音频-文本契约适配：Rust模块 `audio_text.rs` 提供 contract_ready 与 status/selftest 命令；Python 桥 `audio_text_bridge.py` 加载固定 revision 的 CLAP ONNX（Xenova/clap-htsat-unfused，revision c28f2883575e590e04d3146ff0713c2448d691ba），做文件契约核验与ONNX张量自检，音频塔输入实测 [1,1,1001,64]，双塔各输出512维向量；encode_text 做文本塔编码。桥严格区分“文件契约/张量自检”与“真实音频语义推理”：未做音频内容语义推理，也不做中文相关性评测。
-- model_registry 原硬编码的 audio_text_ready/download_supported 改为真实能力判定（manifest存在且SHA256通过、音频文本契约就绪、下载模块启用的组合）。
-- 前端 audio-intelligence.tsx 接入下载队列进度/取消与ONNX自检；tools-page.tsx 文案改为“模型下载管理已实现、语义推理未实现”。
-- 修复：text_model_quantized.onnx SHA256 抄写多一位已更正（64位）；已存在但校验失败的损坏文件现仅在下载校验通过后才替换。
-- 验证：model_download 8项、audio_text 2项、model_registry 2项 Rust 测试通过；audio_text_bridge_test.py 8项通过且真实 status/selftest/encode_text 跑通；前端与debug构建通过，未生成安装包。catalog::tests::real_worker_cancel_resume_and_single_task_guard 仍为既有超时问题，与本批无关。
-
-边界：音频内容语义推理、中文相关性评测、联网下载切换、ONNX再分发许可审计、真实GUI/听审、万条/十万条、PT真实工程导入与生产支付均未完成；真实万条发布闸门与S1.4安装升级实测保持。
-
-## 0.1.11 CLAP 语义检索接线与波形修复
-
-接续 0.1.10，落地 24 号复盘“CLAP 接入检索”快赢，并修复列表波形“暂不可用”。
-
-- 新增 `src-tauri/src/semantic_vector.rs`：CLAP 双塔向量索引，独立 SQLite 按固定 revision 隔离；命令 `semantic_vector_build/status/cancel/search_text/search_audio`；批量 `encode_audio_batch` 一次加载 audio ONNX 处理多条，余弦 Top-K，带进度/取消/失败隔离，以音找音排除自身。
-- `audio_text.rs` 暴露 `run_bridge_op` 供复用；`audio_text_bridge.py` 新增 `encode_audio`/`encode_audio_batch`，真实解码 → log-mel → 512 维 L2 归一化向量（FFmpeg 48k 单声道，长音频确定性取开头 10 秒）。
-- 前端 `audio-intelligence.tsx` 新增“CLAP 语义检索”面板：构建/取消索引、中文文本检索、以音找音；文案改为“已接入本地离线检索，中文相关性评测未执行”。
-- 波形修复：`player.rs` 的 AtomicBool 单槽互斥改 `Mutex<()>` 在 `spawn_blocking` 内排队；`waveform-data.ts` 队列 24→64，新增 `withWaveformRetry` 仅对瞬时竞争错误退避，永久错误立即上抛。消除“波形暂不可用·点击重试”。
-- 验证：Rust 135 通过 / 1 既有超时失败 / 5 忽略（`catalog::tests::real_worker_cancel_resume_and_single_task_guard`，与本次无关），`semantic_vector` 6 项、`audio_text` 2 项、波形锁测试通过；Python 21 项、前端 9 项通过；debug 构建通过，未生成安装包。
-- 版本升至 0.1.11；EXE ProductVersion 0.1.11，24618496 字节，写入时间 2026/11/05 12:56:18。
-
-边界：CLAP 中文相关性评测未执行，不宣称检索质量达标；向量索引真实万条稳定性未实测；ONNX 再分发许可未审；长音频未与官方逐帧对照。真实 GUI/听审、PT 实测、生产支付、十万条专项仍保持未完成。
-## 0.1.12 BWF/iXML 元数据适配与中文评测工具
-
-接续 0.1.11，落地 24 号复盘中期项中的「iXML/BWAV 读取+回写」，并把「中文相关性评测」从口头闸门变成可复现工具。
-
-- 新增 `src-tauri/src/bwf_metadata.rs`：RIFF/WAVE 容器读写，解析 `bext`（描述/制作者/参考号/日期时间/timeReference）与 `iXML`（PROJECT/SCENE/TAKE/TAPE/NOTE + 私有 `SW_` 字段：分类/关键词/许可证/作者/来源/UCS）；命令 `bwf_read_metadata`、`bwf_write_metadata` 只接受素材 id，不接受前端传任意路径。
-- 回写只替换 bext 与 iXML，其余 chunk 连头带数据逐字节复制（含奇数补位）；缺 bext 时插在 `fmt ` 后；重算 RIFF 长度；同目录临时文件 → 回读校验 → 原子替换，失败保留原文件。RF64 只读、非 RIFF 拒绝、超长 bext 字段报错不截断、未知 iXML 元素原样保留。
-- 前端新增 `src/bwf-metadata.tsx`：详情栏「BWF / iXML 元数据」面板，9 个字段可读可写，写后提示目录需重扫。
-- 新增 `src-tauri/src/semantic_eval.rs` 与 `src/cn-eval.tsx`：中文相关性评测，指标 hit@1/3/5/10 与 MRR；评测集为 JSON（查询 + 期望文件名片段），未标注查询不进分母；索引为空直接报错，不出假指标。模板见 `tests/cn-relevance-eval.template.json`。
-- 验证：Rust 全量 151 通过 / 6 忽略 / 1 既有偶发失败；`bwf_metadata` 10 项、`semantic_eval` 6 项全绿；`real_ffmpeg_bwf_roundtrip`（ignored）已实跑，写回后音频 data chunk 逐字节不变；前端 tsc + Vite 通过；未生成安装包。
-- 新增 `THIRD-PARTY-NOTICES.md` 初版（第三方组件许可，待补全文）。
-- 版本升至 0.1.12；EXE ProductVersion 0.1.12，24943616 字节，写入时间 2026/11/05 15:08:14。
-
-边界：中文评测指标仍为零产出（评测集 expected 全空，需人工标注）；BWF 面板未做真实 GUI 手测，仅用本机 FFmpeg 生成的 BWF 验证，Soundminer/PT 导出文件未对照；只透传 `axml`/`chna`/`cart`/`ds64` 不解析语义；AAF/OMF 与 PT Spotting 未开始；许可声明仍为工作稿，`bundle.active` 未开启。
-## 0.1.13 更名 SFX Tools 与 EXE 版本信息补全
-
-按人类指令「改名为 SFX Tools，exe 不管在哪都要有版本信息，更新后检查波形」。
-
-- 更名范围到文件名：`productName` → `SFX Tools`，Cargo 包名与 npm 包名 → `sfx-tools`，产物由 `sound-workbench.exe` 变为 **`sfx-tools.exe`**；窗口标题、侧栏品牌（`SFX TOOLS`）、关于页、`document.title`、`index.html` 标题、单实例窗口匹配串、`verify.ps1` 的结束进程路径同步更新。桌面快捷方式已重建为 `SFX Tools.lnk` 指向新 exe，旧的 `Sound Workbench.lnk` 已移入回收站。
-- EXE 版本资源补齐（来源：`tauri.conf.json` 的 `bundle.publisher` / `bundle.copyright` + `productName`）：`ProductName=SFX Tools`、`FileDescription=SFX Tools`、`CompanyName=SFX Tools`、`LegalCopyright=© 2026 SFX Tools`、`FileVersion/ProductVersion=0.1.13`。此前 CompanyName 取自 identifier 第二段（soundworkbench）、版权为空。
-- 数据目录与目录库**刻意保持不变**：当时 identifier 仍为 `local.soundworkbench.desktop`（当前已改为 `local.sfxtools.desktop`），`%LOCALAPPDATA%` 下的目录库、向量索引、模型登记不受更名影响，避免既有素材索引丢失。
-- 波形：0.1.11 的修复保持原样（`player.rs` 用 `Mutex<()>` 在 `spawn_blocking` 内排队、`waveform-data.ts` 队列 64 + `withWaveformRetry` 仅对瞬时竞争退避），本轮未改波形代码；Rust 152 项与前端波形 9 项测试通过。真实 GUI 表现待人类手测。
-- 验证：Rust 152 通过 / 6 忽略 / 0 失败（既有偶发超时本轮通过）；前端 tsc + Vite 通过；EXE ProductVersion 0.1.13，24943616 字节，写入时间 2026/11/05 15:51:18；未生成安装包。
-
-边界：更名只覆盖工程与应用界面、快捷方式；知识库历史文档中的旧名按存证保留。`OriginalFilename` 字段 tauri-build 不写入，属性里为空。未做真实 GUI 手测（人类安排后测）。
-
-## 0.1.16 字号与字体可读性调整（含 0.1.15）
-
-按人类反馈「字号有点小，字体优化，这个字体看着累」调整；0.1.15 的版本号修复与常用路径颜色标记一并提交（0.1.14 为过渡版本号，无独立交付）。
-
-- 诊断：渲染环境 2560×1440、系统缩放 150%（`innerWidth 1440`、`devicePixelRatio 1.5`），12px CSS 约合 18 物理像素，属可读区间；问题在档位本身——全库 216 处字号声明最小值到 8px，表头/表体 10px、副路径 9px、状态栏 10px，中文在该区间笔画糊连。
-- 字号：246 处整体上移一档，映射单调不跨档 `8→10 9→10 10→11 11→12 12→13 13→14`，14px 以上（标题、时间码、播放键、图标字号）不动；脚本只匹配 `font-size:Npx` 与 `font:` 简写中的字号，不触碰高度、边距、行高。
-- 阅读面：在 `workspace-shell.css` 末尾追加「可读性基线」，`th` 12px/30px、`td` 12px/53px、`.asset-name strong` 13px/1.5、`.asset-name small` 11px/1.45、`.asset-name` 最小高 42px、状态栏 11px/28px、导航项 35px、`.pins-select` 26px、分页按钮 30px。
-- 字体：`--mono` 由 `Consolas,'Cascadia Mono',monospace` 改为 `'Cascadia Mono',Consolas,'Microsoft YaHei UI',monospace`——原栈无中文回退，路径列中文掉宋体、与西文笔画割裂；`--body` 保持雅黑优先并挂 `Segoe UI` 兜底。
-- 布局修正：`.sidebar-pins` 由 `column-reverse` 改回 `column`，常用路径标题回到列表上方。
-- 验证：`tsc` 与 `npm run tauri -- build --debug --no-bundle` 通过；EXE `FileVersion`/`ProductVersion` = 0.1.16，24963072 字节，写入时间 2026/11/05 18:18；五屏（音效库/音乐库/音频工具/目录右键/色板菜单）经 WebView2 调试端口截图核对，无裁切与重叠。
-
-边界：列表行高 49→53px，每屏少显示约 1 行；`src-tauri/icons/*` 的候选图标仍在试验中，未纳入本次提交；E 盘素材路径未恢复，波形列仍显示「文件缺失」，属数据问题。
-## 0.1.17 界面主题化与工具页图标
-
-按人类六条界面反馈落地：目录图标与标题、播放条两行右对齐、删长提示、工具页入口、主题色彩、按钮参考图优化。
-
-- 目录树：`folder-tree.tsx` 用内联 SVG `FolderGlyph` 替换 `▱` 字符，闭合／展开两套造型（有子项且展开时换成开盖形状，选中态跟随 `--accent`）；侧栏标题「原路径目录树」改为「路径目录」。
-- 播放条右对齐：`.player-heading` 与 `.wave-view-controls` 改 `justify-content:flex-end`，「待机 尚未播放 波形:…」「波形视图 峰值」两行靠右；删除播放器下方长提示，只保留 `Space 播放／暂停`。
-- 二级标签栏：素材库顶栏在库切换右侧新增 `.tool-tabs`，工具页与库内工具抽屉都能横向切换全部 11 个工具页；`openTool` 同步调整——在音频工具页内点库类工具不再跳回素材库；`.tool-directory` 改为只在总览或搜索时出现，打开具体工具后让位给内容区。
-- 工具图标：新增 `src/tool-glyphs.tsx`，11 个工具页各一枚 24×24 线性图标（放大镜内电平条／标签／双矩形／双向箭头／插头／三层堆叠／文本行+放大镜／导入托盘／人像／健康曲线／信息圈），另含 `grid`、`back` 两枚动作图标；标签栏 13px、卡片徽章 15px、动作按钮 14px。首版「放大镜内正弦波」在 13px 下糊成一团，改为三条电平条后小尺寸可辨。
-- 主题系统：新增 `src/theme.css` 与 `src/theme.ts`——`<html data-theme="dark|light" data-accent="gold|blue|teal|violet">` 共 8 组组合（4 主色 × 亮暗）；`:root` 保留暗色令牌，`[data-theme=light]` 整体覆盖亮色；强调色阶用 `color-mix(in srgb,var(--accent) …)` 派生 `--accent-wash`／`--accent-line`／`--accent-line-strong`／`--accent-hover`／`--wave-fill`／`--wave-line`，一处改主色即全站联动。选择存 `localStorage` 键 `sfx-tools-theme-v1`；`index.html` head 内联首帧脚本先写 `dataset`，避免浅色启动时闪一帧暗底。
-- 颜色收编：`workbench.css` 的 `:root` 只留字体与尺寸，颜色全部移交 theme.css；脚本批量把 77 处写死色值映射为变量（含 `#151719ee` → `color-mix(in srgb,var(--bg) 93%,transparent)`、`#818885` → `var(--muted)`）。
-- 设置：`显示与布局` 顶部新增「强调色」四个色点（选中态双层描边）+「底色」深色／浅色下拉，与列表密度、波形配色并列。
-- 验收：`tsc --noEmit` 与 `npm run tauri -- build --debug --no-bundle` 通过；EXE 0.1.17，24966656 字节，2026/11/06 09:47。像素审计——暗紫主题高饱和像素 285 个落在 220–300° 色相、金色仅 6 个，暗金主题反之（金 61／紫 19），证明强调色真正生效；文字对比度浅色 5.39–5.73:1、暗色 7.08–7.53:1，12px 正文均过 WCAG AA。逐屏截图覆盖工具总览、素材库、设置对话框、目录右键在亮暗两种主题下的表现。
-
-边界：`spectral-view.css` 仍留 12 处频谱画布配色（刻意保持深底，避免浅色下频谱对比不足）；素材标签的 6 种分类色与 `#0006/#0008/#0009` 阴影未收编为变量；波形配色仍是既有「暖金／青绿」偏好项，未与强调色联动；`src-tauri/icons/*` 三版候选图标仍待人类选定，未纳入提交；安装包未生成。
-
-## 0.1.18 波形声道分轨与详情窗口重排
-
-按人类反馈「波形配色只留蓝、白」「波形要能区分立体声与单声道」「详情窗口按参考图整理、标签与元数据可折叠」重做。
-
-- 波形配色：删除「暖金 / 青绿」两套，改为「蓝 / 白」。浅色主题下白色波形自动转墨色（否则白底上不可见）；旧的 `amber`／`mint` 偏好值一律回落到蓝色，不需要手动重设。
-- 声道分轨：三处波形数据源都补了每声道包络——`player_waveform`（列表前段 60 秒）、`full_wave`（播放器全长）、`visual_analysis`（峰值/RMS、频谱、组合模式）。立体声按上下两轨绘制、中间一条分隔线、左侧 L / R 标记；单声道仍是单条居中；多声道（5.1 等）回落单条，不硬拆。
-- `visual_analysis` 另记每声道 RMS，立体声下「外层峰值 + 内层 RMS」也能分轨显示，不会出现峰值两条、RMS 一条的错位。
-- 缓存口径：`WAVE_CACHE_VERSION` 3→4、完整波形 `VERSION` 1→2、可视化 `VERSION` 1→2。旧记录缺分轨字段，必须整批失效重算，靠版本号比按字段兜底更可靠。
-- 详情窗口：新建 `src/asset-detail.tsx` 与 `asset-detail.css`，按参考图重排为「文件信息 / 我的标签 / 内嵌元数据 / AI 分类标签 / 原始文件位置」五段，每段可折叠；文件信息是行式「左标签 + 右对齐值」，超长省略并在悬停时给全文。
-- 标签与元数据：折叠态只显示标签小圆点或一句话状态（「还没有标签」／「暂无嵌入元数据」），点「编辑」才展开输入框；元数据折叠时右侧是「编辑」，展开后换成 bext / iXML 状态。
-- 读取合并：`useBwfMeta` 提到详情层，`BwfMetadataPanel` 新增 `injected` / `useInjected` 注入参数，同一素材只读一次元数据；写回后刷新详情与面板两处。原 `asset-annotations.tsx` 删除。
-- 验收：`player::tests` 19 项、`visual_analysis` 4 项、`full_wave` 3 项通过（新增 `stereo_waveform_keeps_per_channel_lanes`）；全量 `cargo test` 152 通过 / 2 失败（`catalog::real_worker_cancel_resume_and_single_task_guard` 的超时断言、`model_download::single_file_full_download_is_verified` 需外网，均为既有偶发，与本轮无关）；`tsc --noEmit` 与 debug 构建通过；EXE 0.1.18，25010176 字节，2026/11/06 10:43。
-- 实测：合成一段「左声道前 1.5 秒满、右声道后 1.5 秒满」的立体声与一段单声道，导入临时目录验证——`channel_peaks` 前后半段均值为 0.393 / 0.035，与信号完全一致；单声道 `channel_peaks` 为空、列表按单轨渲染。验收后临时条目已从素材库移除。
-
-边界：列表小波形只有 34px 高，立体声两轨各约 16px，够看出「上下两条 + 分隔线」，看不清左右电平细节；`spectral-view.css` 的画布配色未接新配色；「按频谱着色」模式仍然保留，是否下线待定。
-
-## 0.1.19 列表列重构与音乐库（配乐）窗口
-
-按人类三条反馈落地：列设置删除「状态」、参考图 1 重排列表、参考图 2 优化配乐窗口。裁决为「列结构＋行高紧凑」与「筛选维度条＋BPM/调性列＋音乐详情组」。
-
-- 列模型：`workbench-state.ts` 的 `ColumnId` 由 6 项扩到 12 项，删掉 `status`，新增 `#`／分类／声道／收藏／播放列表，以及只在音乐库出现的 BPM／调性（`musicOnly`）。`columnDefinitions` 每项带 `widthIndex` 与 `musicOnly`／`sortable` 标记，`visibleColumns(layout,library)` 按库过滤，列设置里音效库看不到 BPM／调性。
-- 旧布局迁移：6 项／5 项旧列宽数组按列名回填到新索引；纯旧列序、或「旧五列在前＋新列被追加在后」的升级中间态，整体回到新默认列序，同时清掉状态列残留的隐藏项。用户已经调过顺序（存档里出现新列且不是追加型）则继续沿用。
-- 紧凑列表：行高 53→38px（舒适密度 48px），素材名单行显示并去掉音频扩展名，完整文件名与路径移到悬停提示，小波形 34→28px。状态信息不丢——文件缺失／已变化／读取失败的行在名称前加红色小圆点，悬停看全文，不再占一列。
-- 表头排序：文件名／时长／采样率三列可点击切换升降序并显示 ▲▼，`aria-sort` 同步；后端 `sort` 白名单补 `name_desc`／`duration_desc`／`rate_desc`，NULL 时长仍排最后；顶部「排序方式」下拉显示当前字段而非空值。
-- 行内操作：♡ 即时收藏／取消（`catalog_set_favorite`），≡ 弹出播放列表浮层，可选现有歌单或新建后直接加入（`library_playlist_create` + `library_playlist_add`）。新建 `playlist-picker.tsx`／`playlist-picker.css`，所有写入只改本机目录、不动原音频。
-- 音乐库筛选维度条：删除折叠式的 `music-categories.tsx`，改为 `music-filters.tsx`／`music-filters.css` 常驻一行「曲风／情绪／用途场景／乐器／人声／BPM／调性／时长」下拉。维度值来自已有标签（带计数）＋内置建议，可多选并取交集；后端 `catalog_list` 新增 `tags:Vec<String>`，逐项生成 EXISTS 条件，上限 8 项。已选条件以 chip 显示，可单个 × 或「清除全部」。每个下拉底部有「自定义…＋加到素材」，把 `维度:值` 写进所选素材的标签；曲风兼容早期 `曲风:` 前缀。
-- 时长维度走真实 `duration` 区间（后端新增 `min_duration`／`max_duration`，未知时长一律排除），不伪造 BPM／调性自动分析；BPM／调性列从 `BPM:`／`调性:` 标签读取，未标注显示「—」。
-- 音乐详情组：`asset-detail.tsx` 新增 `library` 参数，音乐库时多出「音乐信息」组（艺术家／专辑／BPM／调性／年份／曲风），编辑表单写回同维度标签并保留其他标签，原音频不改写。
-
-验收：全量 `cargo test --bin sfx-tools` 156 通过 / 0 失败 / 6 忽略（新增 `sorts_descending_and_filters_by_duration_range`、`multiple_dimension_tag_filters_intersect`）；`tsc --noEmit` 与 `npm run tauri -- build --debug --no-bundle` 通过；EXE 0.1.19，25026560 字节，2026/11/06 11:27。CDP 端到端模拟 0.1.18 存档升级：音效库列序变为 `# / 波形 / 文件名 / 分类 / 时长 / 声道 / 采样率 / 收藏 / 播放列表`，音乐库多出 BPM／调性，行高实测 38px；点表头排序箭头切换为降序、播放列表浮层、维度多选 chip、时长「3 分以上」把 2169 条筛到 180 条，逐项截图核对暗色／亮色无裁切。
-
-边界：列多了之后窄窗口仍需横向滚动（1440px 默认窗口基本铺满）；「按频谱着色」模式仍保留，是否下线待定；`src-tauri/icons/*` 三版候选图标仍待选定，未纳入提交；安装包未生成。
-
-## 0.1.20 全长波形、跨语言搜索与设置页扩展
-
-按人类六张参考图与本批文字需求落地；中途人类追加裁决「波形显示全部，不能只显示片段」，据此**推翻**本批早期「简化小波形只解码前 12 秒」的方案，并把历史上「列表波形最多前 60 秒」的截断一并取消。
-
-- **全长波形**：`player.rs` 不再按固定秒数截断，改按文件头时长计算读取上限（多留 1 秒容错）；分桶数超过 2×目标峰值时两两归并、桶宽翻倍，内存恒定且末尾瞬态不丢。`WAVE_CACHE_VERSION` 5→6，旧缓存只含片段峰值，整批失效重算。点击波形试听的位置上界同步改为真实文件时长，不再卡在前 60 秒。
-- **简化小波形**（默认开）：仍是**整条音频**，只是压成 512 峰、一条单色包络、不分左右声道；完整规格为 4096 峰且保留分轨。两者缓存目录与 `WaveIdentity.variant` 分离，互不复用。单线／单色只省 SVG 渲染，提速来自缓存复用、流式降采样与全局解码串行锁（`WAVE_DECODE_LOCK`），不靠截断内容。
-- **工具页折叠**：进入音频工具自动折叠左素材栏、右详情栏、底部播放器，离开时恢复原布局；可在设置里关闭。
-- **跨语言搜索**：`multilingual.rs` 本地静态中／英／日词表，输一种语言同时命中三种写法，同一词的候选 OR、词与词之间 AND；所有候选仍走 SQL 绑定参数，标签／分类／格式／时长／收藏／播放列表筛选不受影响。搜索条有「跨语言」开关，设置里可关。
-- **设置页**：分类由 5 个扩到 7 个。新增输出设备下拉（`cpal = "=0.15.3"`，按名称 `try_from_device`，设备拔掉或打开失败静默回落系统默认）、三个试听行为开关（选中即试听／重选从头播／拖到 DAW 时停止）、「缓存波形图」面板（开关、自定义路径、分组统计、清空、预生成进度与取消）、「临时文件」清理、「数据备份」（每次独立目录永不覆盖，`VACUUM INTO` 一致性快照 + SHA256 + `integrity_check` + manifest，附 localStorage 设置快照）。所有可再生缓存统一受设置页缓存根治理，自定义路径下次启动生效；清理与备份只碰白名单目录。
-- **波形缓存事实（回答本批提问）**：波形确实占磁盘，峰值 envelope 存 `waveforms-v1` / `waveforms-mini-v1` JSON，单条 ≤128KB、总上限 16MB／256 条，另有完整波形与高级频谱目录。实测本机 323 个文件／16MB（列表波形 226 个／11MB、简化小波形 59 个／349KB、完整波形 35 个／3.1MB、高级频谱 3 个／639KB），可在设置页查看、改路径、关闭或清空。
-
-验收：`cargo check --all-targets` 通过；`cargo test --bin sfx-tools` 172 通过 / 1 失败 / 6 忽略，唯一失败为既有时间敏感用例 `catalog::real_worker_cancel_resume_and_single_task_guard`（用 0.1.19 HEAD 版 `catalog.rs` 对照重跑同样超时，0.1.18 验收记录里也标注过它，与本批无关）；`tsc --noEmit` 通过、前端波形单测 10/10、debug 构建通过。EXE 0.1.20，25,324,544 字节，2026/11/06 13:01（全长改动后最终重建）。CDP 实测：`app_version`=0.1.20；对库中 3534 秒（约 59 分钟）的素材分别取简化／完整波形，两者 `analyzed_duration` 均为 3534、`truncated=false`（512／4096 峰）；跨语言 `rain` 2→4 条、`雨` 2→4 条、`雨音` 0→4 条，`thunder`／`雷` 0→0（不伪造命中）；输出设备枚举出系统默认与 UR22C 等真实设备；数据备份实产出 2,150,400 字节 catalog 快照、`integrity=ok`。暗／亮两色 12 张截图核对设置四个新增面板与工具页折叠／恢复，无裁切。
-
-边界：全长解码使首次读取长音频比旧的 60 秒截断慢，靠缓存与设置页预生成摊薄；对包含大量长音频的库，批量预生成会明显耗时，可随时取消。文件头时长缺失的异常输入仍退回 2400 万采样安全上限，此时界面标「前段」。6 张参考图的视觉稿仅作对照，未逐像素复刻；「按频谱着色」是否下线、三版图标定版、安装包仍待人类拍板。
-
-## 0.1.21 内嵌元数据检索开关
-
-按人类「搜索栏跨语言按钮旁加『含元数据』开关，可在设置更改默认开启、可手动关」落地。核查确认 0.1.20 既没有这个按钮，也没把 BWF/iXML 写进检索列（关键词只匹配 `a.name || a.path || COALESCE(m.tags_search,'')`），因此做的是后端到前端的完整闭环，不是 UI 假开关。
-
-- **索引**：`catalog.rs` 增 `assets.meta_search TEXT`（`NULL` = 旧库未索引、空串 = 已索引但无内嵌字段）；`metadata_search_text` 只对 WAV 调 `bwf_metadata::read`，取 bext 描述／制作者／参考号／日期时间，以及 iXML 的 PROJECT／SCENE／TAKE／TAPE／NOTE 与 `SW_` 私有字段（项目、场景、条次、备注、分类、关键词、许可证、创作者、来源、UCS 等），去控制字符后拼成一行、截断 4096 字符。`record_file` 在新增／更新／旧库补索引时写入，尽量不重复解码音频。
-- **检索**：`SearchFilter` 增 `metadata:bool`，`catalog_list` 增 `metadata:Option<bool>`；开关打开时把 `COALESCE(a.meta_search,'')` 拼进关键词匹配式。跨语言扩展、标签／分类／格式／时长／收藏／播放列表筛选不受影响，用户输入仍全走 SQL 绑定参数。
-- **回写**：`bwf_write_metadata` 写盘成功后调 `CatalogState::refresh_metadata_index` 刷新单条索引；刷新失败不回滚音频、不掩盖写入成功。
-- **两层状态**：设置页 `preferences.metadataSearch` 是持久化默认值（默认开，旧存档缺字段也默认开）；搜索栏「含元数据」是本次使用临时开关，手动关不写回偏好，设置改默认值时工具栏同步、重启按默认值恢复。设置页「素材库」新增「检索时默认包含内嵌元数据」复选框，搜索栏第二个按钮复用已有 `.search-toggle` 样式。
-
-验收：`cargo check --all-targets` 通过；全量 `cargo test --bin sfx-tools` 176 通过 / 0 失败 / 6 忽略（新增 3 个元数据单测，历史 flaky 用例本轮通过）；`tsc --noEmit` 通过，`tests/preferences.test.mjs` 2/2、波形单测 10/10；`verify.ps1 -Action build` 通过，EXE 0.1.21／25,329,152 字节／2026-11-06 14:28。CDP 实测：`app_version`=v0.1.21；「跨语言」「含元数据」初始都按下，手动关后 placeholder 回退而 localStorage 默认值仍是 `true`；设置里关掉默认值后 reload 保持关闭；`catalog_list` 的 `metadata:true`／`false` 都被接受。暗／亮共 7 张 `v21-*.png`。版本四处同步 0.1.21。
-
-边界：**0.1.20 及更早建立的素材库需重扫一次**才能补齐 `meta_search`；BWF/iXML 回写只自动刷新当前这一条。只覆盖 WAV/BWF 的 bext／iXML 已知字段，MP3／FLAC／AIFF 没有这些内嵌字段（用户标签仍可搜），`axml`／`chna`／`cart`／`ds64` 未解析；索引是拼接单行文本，不分词、不做字段权重、不接语义向量。工程仓本批未提交，知识库仓按约定不自动提交。
-
-## 0.1.22–0.1.26 交付摘要（均仅 EXE，未提交源码）
-
-0.1.22–0.1.26 五批均按「只更新可执行文件、不出 NSIS 安装包」交付，详细授权原话、代码改动与验证数据见知识库项目 54 的 `Documentation.md` 与仓库 `HANDOVER.md`。
-
-- **0.1.22 界面改版**：空状态分层排版；通用浮窗框架 `panel-dock.tsx`（靠近边缘吸附预览、松手停靠、可拖拽尺寸并持久化）；播放器底部／左侧栏／浮动窗三态（`player-dock.tsx`）。
-- **0.1.23 四项**：窗口标题与品牌统一「SFX TOOLS」、单实例识别改按标题前缀＋exe 名；素材拖出后短时间内拖回按取消处理；新增 M4A（AAC）导入／播放／波形；波形与时长一致的重复素材可合并（只整理目录记录，不动磁盘源文件）。另修列宽偏好被重置、旧版占用素材库时静默崩溃改可读提示。
-- **0.1.24 六项**：收藏可分组（搜索参数 `favorite_group`／`favorite_ungrouped`）；列表迷你波形改手型光标；主波形十字光标拖选片段，可试听（到片段末尾自动暂停）与导出 WAV（`audio_clip_export`，单段上限 600 秒、不覆盖同名）；左侧六个快捷入口与底部六个音频工具均可折叠为图标并记住偏好；素材详情面板加摘要卡与分组去重；顶部「∿」换为与 EXE 图标同款内联 SVG（`brand-mark.tsx`）。
-- **0.1.25 十三项**：窄窗侧栏可拖拽；关「含元数据」仅搜文件名且搜索栏开关与设置默认值双向写回（取代 0.1.21 临时开关语义）；右键菜单单行化＋解释改悬停；默认强调色蓝 `#6aa9e0`；删除列表密度选项；工具页无侧栏并拆「工具／管理」两个应用内浮窗、UI 层 AI 痕迹移除（后端休眠保留）；底部播放区同排重排、左下六按钮中文、重点按钮着色；蓝色声波柱 logo 统一（SVG＋ico）；按钮高度／圆角 token 统一；收藏分组改侧栏单层文件夹树；设置弹窗锁定 690×560；顶栏账号改下拉菜单不再切页（骨架参考 SoundSeeker 1.1.8 静态实证，动作走本项目 licensing，不接真实支付）。
-- **0.1.26 三项**：音乐库筛选维度改手风琴（同时只开一个下拉，选中不自动收起），筛选模板移入设置可编辑并持久化（`filterTemplates`）；右下角导入任务面板缩至 268×158；反转／单声道分离点击即按默认参数生成（不弹窗、不自动播放，进度＋试听／导出），循环点击直接切换，距离／效果器／叠层改为底部工具栏向上展开侧边栏（`audio-side-panel`，三标签含内嵌叠层），变速改为音量右侧滑杆、松手生成并自动试听。
-
-验收（0.1.26）：`npx tsc --noEmit` 通过；前端 `node --experimental-strip-types --test tests/*.test.mjs` 60 项通过；`cargo test` 183 通过 / 0 失败 / 6 忽略；release EXE 0.1.26／18,285,568 字节，SHA256 `07e97151…87b05b0`；CDP 逐项核对 3 项（筛选一次只开一个、面板 268×158、反转/单声道分离无弹窗、循环直切、上延侧栏 380×545、变速 1.25×/1.50× 自动试听）。五批源码改动累积在工作区未提交，提交时只 `add` 涉案路径。
-
-## 0.1.56 音乐库 BPM／调性
-
-导入音乐库后自动排队估算 BPM 与调性：单线程后台 worker，只写目录库、不动源文件、不写用户标签；结果只作候选，人工标签在列表与详情里优先。
-
-- 算法来自 bpm-key-tools 的 DSP 分支（analysis.rs → bpm_key.rs），自写 FFT＋自相关＋Krumhansl 模板，无第三方算法与模型依赖；release 单条 23–115 ms。
-- 无稳定拍点的铺底/氛围素材按设计返回 undetermined（列表显示「—」），不硬凑 BPM；调性一律给 top-1/top-2 候选，置信度普遍很低，界面用「?」与悬停提示要求人工复核。
-- 历史库里没分析过的素材可在「管理 › 库维护 › 分析音乐库 BPM／调性」补齐；进度同页可见，可取消。
-
-## 0.1.57 侧栏瘦身与字标重绘
-
-- 侧栏删除「音乐库／音效库」标题行与浮动按钮，纵向省 32px；停靠/浮动改为直接拖拽——左缘竖条拖动即浮动、双击在停靠与浮动间切换、拖回左侧边缘自动吸附，功能一项没少。
-- 顶部英文字标重绘为 1200×800 高清版（同版式：SFX＋五根渐变波形＋TOOLS 满宽），替换原 299×200 的发虚图；26px 显示高度下不再有毛边。
-
-## 0.1.58 账号窗口改版
-
-按 Google／OpenAI 账号页的路数，把原来 1000×806 的双栏窗口收成 620px 单列：顶部是身份块（头像、名称、邮箱、退出），下面三行状态（登录方式、手机号、设备 / 2），登录表单只在未登录时出现，手机号绑定与设备列表点开才展开，本地开发服务收到页脚。
-
-- 删掉的是开发期文案与结构：三步向导、四块统计卡、OAuth Client ID／Secret 实现说明、四类拦截点清单、授权说明长文、顶部三个「未配置」胶囊。
-- 保留全部功能：GitHub／Google 入口、邮箱登录与注册、手机号本机记录、设备与授权、刷新授权、解绑本机（占位）、开发服务面板。
-- 手机号绑定仍是本机记录（短信通道未接入），只在展开区里说明一次，不再占正页。
-- 邮箱表单里的「当前为本地开发账号：……不代表邮箱所有权已验证」整段与「先配置本地开发服务与公钥后才可注册、登录」换成一行「本地账号服务未连接，注册与登录暂不可用」；「本地开发账号」字样统一改为「本地账号」。
-
-
-
+- 可执行文件：`D:\Apps\sfxtools\app\SFX Tools.exe`（Tauri release/no-bundle，非安装包）
+- 桌面快捷方式：`SFX Tools（稳定版）`，目标为上述 exe，工作目录为 `D:\Apps\sfxtools\app`
+- 同目录 `SHA256SUMS.txt` 记录校验值；更新前的旧 exe 备份为 `SFX Tools.exe.<YYYYMMDD-HHMM>.bak`（只保留最近一份）
+- 存储按 `D:\Apps\sfxtools\` 五子目录布局（见下方「数据存放」）；首次启动会把旧版 `%LOCALAPPDATA%\local.sfxtools.desktop\` 的素材库、界面布局（WebView2）、缓存与日志复制过来。旧数据、旧安装目录与 `D:\My-Software\Tools\SFX Tools` 联接已于 2026-12-15 按用户确认清理，不再保留回滚副本；`data\migration-report.json` 保留用于设置页展示迁移记录。
+- 首次启动会弹出「先配一次，之后一键就用」窗口，可为 `UCS Namer`、`Audio Dedup` 两个外部程序选择路径；可点「稍后再说」跳过，之后在「管理 › 扩展配置」重开。外部程序不是运行所必需的。
+
+### 开发模式
+
+- `start-dev.cmd --check`：只加载环境并检查 `cl.exe`、`link.exe`、`rustc.exe`、`cargo`，不启动应用。
+- `start-dev.cmd`：加载 MSVC 环境并执行 `npm run tauri dev`，启动 Vite（`127.0.0.1:5173`）与原生调试窗口。
+- `preview.cmd`（或 `npm run dev`）：仅启动 Vite 浏览器预览，打开 `http://127.0.0.1:5173/`（素材库页面为 `?catalog`）。浏览器里没有 Tauri 原生命令，素材库、波形、播放与拖出等能力需在原生窗口中使用。
+- 调试产物位于 `src-tauri/target/debug/sfx-tools.exe`，可用 `verify.ps1 -Action build` 构建。
+- 本机同一时间只允许一个 SFX Tools 实例打开同一份素材库（启动锁），旧版本仍在运行时会提示先关闭。
+
+## 开发与构建
+
+### 环境要求
+
+- Windows 10/11 x64，已安装 WebView2 Runtime（Windows 11 通常自带）。
+- Node.js 22+ 与 npm（本机验证环境：Node v22.23.5、npm 10.9.9；`npm test` 依赖 Node 的 `--experimental-strip-types`）。
+- Rust `1.99.1`（`x86_64-pc-windows-msvc`，见 `rust-toolchain.toml`）。
+- MSVC C++ 生成工具与 Windows SDK（VS 2022 Build Tools 或 Visual Studio，需提供 `cl.exe`、`link.exe`）。
+- 可选外部依赖：FFmpeg（批量转换/保调变速/部分 Python 桥）、Python 3.12（本地授权开发服务与 AI 桥）、本地 ONNX 模型（CLAP 语义检索/音频-文本）。
+
+本机的 `start-dev.cmd` 与 `verify.ps1` 内置了便携工具链路径：`CARGO_HOME=D:\Ai-Files\Tools\BuildEnv\sfx-tools-rust\cargo`、`RUSTUP_HOME=D:\Ai-Files\Tools\BuildEnv\sfx-tools-rust\rustup`，并按 `vswhere` → `D:\Ai-Files\Tools\BuildEnv\vs2022-cpp` → `C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools` 的顺序寻找 `vcvars64.bat`；`verify.ps1` 还会严格校验 `rustc` 为 `release: 1.99.1` / `host: x86_64-pc-windows-msvc` 并禁用自动安装。**换到其他机器时**请把 Rust 工具链装到对应位置并修改脚本中的路径，或自行加载 MSVC 环境后直接使用下方的 npm / tauri 命令。
+
+### 常用命令
+
+| 命令 | 作用 |
+| --- | --- |
+| `npm install` | 安装前端依赖 |
+| `npm test` | 运行 `test/*.test.ts` 前端单测（`node --experimental-strip-types --test`） |
+| `npm run build` | `tsc && vite build`，类型检查并构建前端到 `dist/` |
+| `npm run tauri dev` 或 `start-dev.cmd` | 启动开发模式原生窗口 |
+| `npm run tauri -- build --no-bundle` | 构建 release 单文件 `src-tauri/target/release/sfx-tools.exe`（不生成安装包） |
+| `powershell -ExecutionPolicy Bypass -File ./verify.ps1 -Action check` | `npm run build` + `cargo check` |
+| `powershell -ExecutionPolicy Bypass -File ./verify.ps1 -Action test` | `cargo test` |
+| `powershell -ExecutionPolicy Bypass -File ./verify.ps1 -Action build` | 构建 debug/no-bundle（构建前只结束路径匹配的本工程 debug exe） |
+| `powershell -ExecutionPolicy Bypass -File ./scripts/release.ps1 -Version X.Y.Z` | 按发版规程：同步版本号 → 前端/Rust 测试 → 低优先级 release 构建 → 校验日志/版本/SHA256/关键标识 → 备份旧稳定版 → 更新 `D:\Apps\sfxtools\app` 与快捷方式校验 → 回报（`-SkipTests` 可复用已通过测试，`-SkipDeploy` 只构建校验，`-GitCommit` 在有 `.git` 时提交并打 `vX.Y.Z` 标签；详见脚本帮助） |
+| `powershell -ExecutionPolicy Bypass -File ./verify.ps1 -Action dev` | 启动开发模式 |
+
+### 测试说明
+
+- 前端单测位于 `test/*.test.ts`，覆盖列布局与默认列序迁移、收藏导出状态/文案、搜索范围、目录树点击与筛选、偏好与音量迁移、统一处理结果通道/声道收敛、波形数据反转预览、失联补救与任务中心状态、`closest` 判空兼容等；当前 12 个文件、66 项用例。
+- Rust 单测位于 `src-tauri/src/*.rs`（`#[cfg(test)]` 模块），用 `verify.ps1 -Action test`、`scripts/release.ps1` 或 `cargo test` 运行；当前 **252 通过 / 2 失败 / 7 忽略**。2 项失败均为 `licensing` 的 Python 互操作测试，硬编码了 `%LOCALAPPDATA%\Programs\Python\Python312\python.exe` 路径，本机该路径不存在时会报找不到路径（与功能改动无关）；另有个别 `model_download` 回环用例依赖本机 curl，网络抖动时偶发失败，重跑即可。`cargo test` 前如缺少 `build\s1-samples\` 合成夹具，先运行 `tools/generate-fixtures.ps1`（需要本机 FFmpeg/FFprobe）。
+- `tests/` 下是迁移前的历史验收脚本（`.mjs`、`.py`），未接入 `npm test`；`tools/` 下是辅助工具（合成样本生成、目录库备份、语义评测脚手架、本地授权开发服务）。
+
+### 版本记录
+
+- 发布规则与顺序见 [`AGENTS.md`](AGENTS.md)「发版规程」；发布脚本为 [`scripts/release.ps1`](scripts/release.ps1)（日常 debug 不动版本号；稳定版新功能升 MINOR、修复升 PATCH；同步 `package.json` / `src-tauri/Cargo.toml` / `src-tauri/tauri.conf.json` 并写 CHANGELOG；无 `.git` 时不擅自初始化，git 可用且获授权时提交并打 `vX.Y.Z` 标签）。
+- 逐版变更见 [`CHANGELOG.md`](CHANGELOG.md)（0.2.0 起为版本次节 + 历史版本表）。
+- 旧版 README（原本的仓库首页与早期开发阶段记录）原样归档在 [`docs/development-log.md`](docs/development-log.md)。
+
+## 数据存放
+
+应用标识为 `local.sfxtools.desktop`（沿用旧标识以便迁移）。默认根目录为 `D:\Apps\sfxtools\`，按五个子目录分工；**不再把运行数据写在 `%LOCALAPPDATA%` 下**（只有 D 盘不可写时才临时回退到 `%LOCALAPPDATA%\local.sfxtools.desktop\`，回退后仍是同样的五子目录结构）。
+
+| 路径 | 说明 |
+| --- | --- |
+| `app\` | 程序本体：`SFX Tools.exe`、`README.md`、`sfx-tools.ico`、`SHA256SUMS.txt`（路径随 exe 所在目录，设置页只读展示） |
+| `data\storage.json` | 引导配置：缓存开关、`data / library / waveforms / clips` 自定义路径、备份目录；固定在默认根的 `data\` 下，即使改了 data 路径也仍从这里读取 |
+| `data\webview\EBWebView\` | WebView2 用户数据（界面布局、列宽、偏好等 localStorage） |
+| `data\logs\crash.log` | 崩溃/错误日志，超过 1 MB 滚动为 `crash.log.1` |
+| `data\backup\` | 数据备份输出目录；每次备份是独立子目录（`catalog.sqlite` 一致性快照、`settings.json`、`manifest.json`、`README.txt`），可在后备配置中自定义 |
+| `data\licensing-v1\`、`extapp\`、`dedup\` | 本地账号/授权数据、外部程序（UCS Namer）路径记忆、Audio Dedup 工作目录与路径记忆 |
+| `data\audio-index-v1\`、`audio-text-v1\`、`semantic-vector-v1\`、`semantic\`、`model-registry-v1\`、`model-downloads-v1\`、`library-maintenance-v1\` | 声学特征索引、音频-文本桥缓存、CLAP 语义向量索引、模型登记/下载缓存、库维护临时文件 |
+| `library\catalog.sqlite` | 主数据库（内嵌 SQLite，WAL 模式）：`assets`、`user_metadata`（收藏/分组/标签）、`playlists` / `playlist_items`、`play_history`、`catalog_directories`、`pinned_paths`、`jobs`、`asset_libraries`、`asset_fingerprints`、`favorite_exports` / `favorite_export_items` 等；同目录有 `catalog.instance.lock`、`startup.lock` 与 WAL/SHM 文件 |
+| `waveforms\` | 波形与频谱缓存：`waveforms-v1`（列表波形）、`waveforms-mini-v1`（简化小波形）、`full-wave-v1`（完整波形）、`visual-analysis-v1`（高级频谱/RMS）；可再生，可随时清空 |
+| `clips\` | 片段导出默认目录与可再生临时产物：`audio-tools-v1`（音频工具结果）、`layer-renders-v1`（叠层渲染结果）、`clip-drag-v1`（拖拽选区临时片段，24 小时过期清理）；导出/拖拽的「选择文件夹」默认从这里打开，仍可另选别处 |
+
+前端界面偏好在 WebView2 localStorage 中：`sound-workbench-layout-v1`（列宽/列序/隐藏列/面板尺寸）、`sound-workbench-preferences-v1`（各类偏好与一次性迁移标记）、`sfx-tools-theme-v1`（主题与强调色）。
+
+### 路径自定义与生效
+
+- 设置 →「存储与缓存」展示五子目录的标签、路径、占用与是否自定义；`app` 只读，其余四类各有「选择路径 / 重置为默认 / 打开当前目录」。
+- 保存后写入 `data\storage.json`，**下次启动生效**；界面会标出「下次启动生效」并同时显示当前仍在使用的旧路径。已保存的自定义路径若不可用（如离线盘），启动时自动回退默认目录并在设置页提示。
+- 修改路径只改配置，**不会自动搬走旧目录里的数据**；需要保留的内容请在退出程序后自行复制到新目录（素材库、授权、WebView 布局）。
+- 目录校验：必须是绝对路径、不含 `..`、无符号链接、可写，且四类目录不能与 `app` 或彼此相同/互相包含。缓存/临时清理只动白名单目录里的普通文件，不递归、不碰 `catalog.sqlite` 与用户导出成品。
+
+### 旧版数据迁移（复制迁移；旧位置已于 2026-12-15 清理）
+
+- 首次以新版启动时（`--storage-migrate-headless` 可只做引导+迁移后退出，不显示窗口），若目标不存在则从旧位置**复制**：
+  - `%LOCALAPPDATA%\local.sfxtools.desktop\catalog.sqlite` → `library\catalog.sqlite`：优先 `VACUUM INTO`（含 WAL 中未检查点的内容），失败回退为复制主库+WAL/SHM 后合并；通过 `integrity_check` 才落盘，绝不覆盖已有目标库；
+  - `EBWebView\` → `data\webview\EBWebView\`；`licensing-v1`、`backup`、`audio-text-v1`、索引目录等 → `data\` 对应子目录；
+  - `waveforms-v1` / `waveforms-mini-v1` / `full-wave-v1` / `visual-analysis-v1` → `waveforms\`；
+  - `audio-tools-v1` / `layer-renders-v1` / `clip-drag-v1` → `clips\`；
+  - `%APPDATA%\sfx-tools\{crash.log, dedup, extapp}` → `data\logs\`、`data\dedup\`、`data\extapp\`；
+  - 旧版自定义过缓存根时，缓存从其自定义目录复制；旧版 `settings-cache.json` 的 `enabled / custom_root / backup_root` 作为首次种子写入配置。
+- 每个文件只补目标缺失项，已存在的一律跳过；复制先写临时名再改名。旧文件一律不删除、不改名。迁移结果写入 `data\migration-report.json` 并在设置页展示；全部成功即有警告才会标记完成，之后启动不再重复扫描旧目录。
+- 若旧版实例仍在运行（旧 `startup.lock` 被占用），新版会提示先关闭旧版，避免新旧两套库各自写入。迁移失败会阻止启动并提示，不会静默新建空库。
+- 回滚：2026-12-15 起旧版目录、旧数据与旧备份已清理，不能再靠运行旧版 exe 回滚；需要回退时以退出程序后复制的整个 `D:\Apps\sfxtools\` 备份或重新构建此前版本为准。注意新版运行期间写入新库的改动不会自动回流旧库。
+
+> 备份/迁移建议：退出程序后复制整个 `D:\Apps\sfxtools\` 即可；也可使用设置页「数据备份」。素材库只保存文件路径引用，换机器/移动素材后需要重新添加路径或使用失联重定位。
+
+## 目录结构
+
+```text
+sfx-tools/
+├─ src/                          # React + TypeScript 前端
+│  ├─ catalog.tsx                # 素材库主界面：列表、搜索、筛选、收藏页、工具栏
+│  ├─ workbench-state.ts         # 列定义、默认列序、列布局清洗与迁移、选择逻辑
+│  ├─ native-player.tsx          # 底部播放器、完整波形、反转预览、片段选区与拖出
+│  ├─ audio-armed.ts             # 统一「处理结果」激活态（反转/分离/距离/效果器/变速）
+│  ├─ processed-drag.tsx         # 统一「拖到 DAW」手柄（catalog_drag_processed）
+│  ├─ waveform-data.ts           # 波形数据/反转时间轴换算等纯函数
+│  ├─ asset-detail.tsx           # 右侧素材详情：收藏/分组、我的标签（库内 SQLite）、文件信息、BWF 元数据
+│  ├─ favorite-export.tsx        # 收藏页「导出到文件夹 / 更新导出」条
+│  ├─ favorite-export-client.ts  # 收藏导出前端状态与命令封装
+│  ├─ task-center*.ts(x)         # 任务胶囊/抽屉与已结束任务持久化状态
+│  ├─ dom-target.ts              # DOM 事件目标/closest 兼容判空小工具
+│  ├─ column-settings.tsx        # 列设置弹窗
+│  ├─ settings*.tsx              # 设置窗口与各面板
+│  ├─ tools-window.tsx           # 管理窗口
+│  ├─ tool-navigation.ts         # 工具注册表与搜索
+│  ├─ plugins/                   # 插件工作区（只读骨架）
+│  └─ ...                        # 音频工具、主题、上下文菜单、样式等
+├─ src-tauri/                    # Tauri 2 / Rust 后端
+│  ├─ src/main.rs                # 入口、程序化建主窗口（WebView2 目录指向 data\webview）、命令注册
+│  ├─ src/storage.rs             # D:\Apps\sfxtools 五子目录布局、引导配置、旧版数据复制迁移与报告
+│  ├─ src/catalog.rs             # SQLite 目录库、扫描、搜索、标签/收藏/播放列表
+│  ├─ src/favorite_export.rs     # 收藏导出到文件夹（增量、冲突另存、只增不删）
+│  ├─ src/desktop.rs             # 资源管理器定位/打开目录、启动提示
+│  ├─ src/source_ops.rs          # 素材来源与文件操作（重定位、移动、回收等）
+│  ├─ src/player.rs / full_wave.rs / visual_analysis.rs  # 试听、完整波形、频谱/RMS（优先级解码闸门、inflight 去重、后台预热）
+│  ├─ src/audio_tools.rs / layer_render.rs / workbench_jobs.rs  # 派生音频工具、叠层渲染、离线任务
+│  ├─ src/bwf_metadata.rs        # WAV/BWF bext/iXML 读写
+│  ├─ src/bpm_key.rs             # 音乐库 BPM/调性估算
+│  ├─ src/settings_ops.rs / crash_log.rs / first_click.rs  # 设置/缓存/备份、崩溃日志、首次点击激活
+│  ├─ src/audio_index.rs / semantic*.rs / audio_text.rs / model_*.rs / multilingual.rs  # 声学索引、语义检索、模型与跨语言词表
+│  ├─ src/extapp.rs / dedup.rs / licensing.rs / plugins/  # 外部程序、去重接入、本地授权骨架、插件
+│  ├─ Cargo.toml / tauri.conf.json / capabilities/
+├─ test/                         # 前端 node:test 单测（*.test.ts）
+├─ tests/                        # 历史验收脚本（.mjs/.py，未接入 npm test）
+├─ tools/                        # 辅助脚本：合成样本、目录库备份、语义评测、本地授权开发服务
+├─ assets/                       # 品牌图、图标、UCS 表、评测样例
+├─ docs/
+│  ├─ images/                    # 本 README 使用的界面截图
+│  └─ development-log.md         # 旧版 README 归档
+├─ scripts/
+│  └─ release.ps1                # 发版脚本：版本同步 → 测试 → 低优先级 release 构建 → 校验 → 备份 → 更新稳定版
+├─ start-dev.cmd                 # 开发启动器（探测 MSVC 环境后运行 tauri dev；桌面「SFX Tools」快捷方式指向它）
+├─ preview.cmd                   # 浏览器预览
+├─ verify.ps1                    # check / test / build / dev 验证入口
+├─ AGENTS.md                     # 协作约定与「发版规程」（含机器纪律、数据路径、回滚）
+├─ CHANGELOG.md                  # 逐版变更记录（0.2.0 起版本小节 + 历史表）
+├─ THIRD-PARTY-NOTICES.md        # 第三方组件许可说明（工作稿）
+├─ rust-toolchain.toml / tsconfig.json / index.html / package.json
+└─ ai_bridge.py / audio_text_bridge.py  # Python 桥脚本（可选 AI 能力）
+```
+
+## 已知限制
+
+- **平台与分发**：仅支持 Windows（资源管理器定位依赖 Windows Shell/`explorer.exe`）；`tauri.conf.json` 中 `bundle.active=false`，构建只产出单个 exe，不生成安装包；目标机器需要 WebView2 Runtime。
+- **只读源素材**：SFX Tools 不移动、不改写源音频；自定义标签、分类、收藏、播放列表只存本机 SQLite，不写入音频文件元数据。素材库绑定本机路径，换盘或移动文件夹后需重定位/重扫。
+- **内嵌元数据**：`bext`/`iXML` 读写只覆盖 RIFF/WAVE（BWF）；MP3/FLAC/AIFF/M4A 只能使用库内标签。RF64 只读，`axml`/`chna`/`cart`/`ds64` 等未知块只透传不解析。
+- **外部依赖**：批量重采样/保调变速依赖本机 FFmpeg（独立进程，不随 exe 分发；支持 `SOUND_WORKBENCH_FFMPEG` 指定）；CLAP 语义检索/音频-文本推理依赖 Python 3.12、ffmpeg 与本地 ONNX 模型（默认指向开发机 `D:/Ai-Files/Tools/BuildEnv/sfx-tools-ai` 与 `build/models`，发布 exe 不携带，未配置时界面会明确提示不可用）；中文语义相关性评测尚无真实人工标注结果，不宣称检索质量指标。
+- **开发中/只读模块**：`插件与制作连接`（VST3 候选扫描、AAF/OMF 只读骨架）与 `Pro Tools 导入预览` 仍为开发中，写入类命令固定返回 `WRITE_BLOCKED`；`UCS Namer` 与 `Audio Dedup` 需要另行安装，SFX Tools 只负责定位与启动。
+- **账号与授权**：本地开发框架，需手动启动 `tools/license-dev-service.py`，不接真实支付、邮件与短信；基础素材管理、试听、标签与导出不依赖账号。
+- **测试环境**：`cargo test` 里 2 个 `licensing` Python 互操作测试硬编码 `%LOCALAPPDATA%\Programs\Python\Python312\python.exe`，该路径不存在时会失败；7 项依赖真实 FFmpeg/Python/长耗时环境的用例默认 `ignored`；`tests/` 历史脚本需手工执行；`build\s1-samples\` 夹具需由 `tools/generate-fixtures.ps1` 生成（不入库）。
+- **截图数据**：README 截图基于临时生成的合成演示素材库拍摄，示例标签、收藏数量与路径（`D:\Temp\sfx-shots\...`）仅作界面展示。
+
+## 相关文档
+
+- [`CHANGELOG.md`](CHANGELOG.md)：逐版变更记录
+- [`docs/development-log.md`](docs/development-log.md)：旧版 README 归档（早期阶段开发记录）
+- [`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md)：第三方组件许可说明（工作稿）
+- [`tools/license-dev-service.md`](tools/license-dev-service.md)：本地授权开发服务说明

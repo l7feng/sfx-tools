@@ -11,6 +11,8 @@ const SCHEMA_VERSION: i64 = 1;
 pub mod library_tools;
 #[path = "source_ops.rs"]
 pub mod source_ops;
+#[path = "favorite_export.rs"]
+pub mod favorite_export;
 
 #[cfg(test)]
 #[path = "catalog_acceptance.rs"]
@@ -96,9 +98,10 @@ impl CatalogState {
                 PRAGMA user_version=1;").map_err(err)?;
             tx.commit().map_err(err)?;
         }
+        // 2026-12-15：删除「最近使用」（导入路径历史）功能；旧库中留存的路径记录一并清除。
+        conn.execute_batch("DROP TABLE IF EXISTS import_history;").map_err(err)?;
         // schema1的兼容扩展，仅新增偏好表，不改写素材或既有任务。
-        conn.execute_batch("CREATE TABLE IF NOT EXISTS import_history (path TEXT PRIMARY KEY, used_at TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        conn.execute_batch("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS user_metadata (
                 asset_id TEXT PRIMARY KEY REFERENCES assets(id) ON DELETE CASCADE,
                 favorite INTEGER NOT NULL DEFAULT 0 CHECK(favorite IN (0,1)),
@@ -154,6 +157,7 @@ impl CatalogState {
             tx.commit().map_err(err)?;
         }
         library_tools::initialize(&conn)?;
+        favorite_export::initialize(&conn)?;
         // 一次性修复：旧版把时长按错误公式写入，清空后由下次扫描按文件头重算；不动素材、任务与用户标注。
         let revision: Option<String> = conn.query_row("SELECT value FROM meta WHERE key='duration_revision'", [], |r| r.get(0)).optional().map_err(err)?;
         if revision.as_deref() != Some("2") {
@@ -225,18 +229,50 @@ impl CatalogState {
         operation(&self.inner.db_path)
     }
 
-    /// 播放只接受目录中的稳定ID，不允许前端直接提供任意磁盘路径。
+    /// 播放、波形、拖出等入口共用的解析门：只接受目录中的稳定ID，不允许前端直接提供任意磁盘路径。
+    /// 2026-12-15：文件在磁盘上找不到（NotFound 且父目录仍可访问）时就地把 status 降为 missing 并写入明确原因，
+    /// 返回带素材名与补救办法的提示，不再把系统原始 os error 2 直接抛到界面；目录记录、收藏、标签、指纹都保留。
     pub fn resolve_asset(&self,id:&str)->Result<PathBuf,String>{
         let conn=connection(&self.inner.db_path)?;
-        let found:Option<(String,String)>=conn.query_row("SELECT path,status FROM assets WHERE id=?1",[id],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(err)?;
-        let (stored,status)=found.ok_or("素材不存在，请刷新目录。")?;
-        if status!="ready"{return Err("素材当前不可播放，请检查是否缺失、离线或已变化，再重新扫描/定位。".into());}
+        let found:Option<(String,String,String)>=conn.query_row("SELECT path,status,name FROM assets WHERE id=?1",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(err)?;
+        let (stored,status,name)=found.ok_or("素材不存在，请刷新目录。")?;
+        match status.as_str(){
+            "ready"=>{}
+            "missing"=>return Err(format!("「{name}」文件缺失，无法播放：可能已被移动或删除。可重新扫描所在目录，或从库中删除。")),
+            "unavailable"=>return Err(format!("「{name}」暂时不可访问，无法播放：可能磁盘离线、权限不足或路径被占用。请恢复后重新扫描所在目录。")),
+            "changed"=>return Err(format!("「{name}」文件内容或位置已变化，请重新扫描所在目录后再播放。")),
+            "error"=>{
+                let detail=conn.query_row::<Option<String>,_,_>("SELECT error FROM assets WHERE id=?1",[id],|r|r.get(0)).optional().map_err(err)?.flatten().filter(|text|!text.trim().is_empty());
+                return Err(match detail{Some(text)=>format!("「{name}」读取失败，无法播放：{text}"),None=>format!("「{name}」读取失败，无法播放。请重新扫描所在目录。")});
+            }
+            _=>return Err(format!("「{name}」当前状态不可播放，请重新扫描所在目录。")),
+        }
         let path=PathBuf::from(stored);
         if !path.is_absolute()||audio_format(&path).is_none(){return Err("目录记录不是受支持的音频绝对路径。".into());}
-        let metadata=fs::symlink_metadata(&path).map_err(|e|format!("素材不可访问：{e}"))?;
-        if !metadata.is_file()||is_reparse(&metadata){return Err("素材已变成非普通文件或链接，请重新扫描。".into());}
-        let canonical=fs::canonicalize(&path).map_err(err)?;
-        if canonical!=path{return Err("素材路径发生重定向，请重新扫描。".into());}
+        // 写库失败不覆盖更重要的可操作提示；状态仍为 ready 时下次调用会再次尝试降级。
+        let downgrade=|state:&str,detail:&str|->String{
+            let _=conn.execute("UPDATE assets SET status=?1,error=?2 WHERE id=?3 AND status='ready'",params![state,detail,id]);
+            if state=="missing"{format!("「{name}」文件缺失，无法播放：可能已被移动或删除。可重新扫描所在目录，或从库中删除。")}
+            else{format!("「{name}」暂时不可访问，无法播放：可能磁盘离线、权限不足或路径被占用。请恢复后重新扫描所在目录。")}
+        };
+        let classify=|e:&std::io::Error|->(&'static str,&'static str){
+            let parent_accessible=path.parent().is_some_and(|parent|fs::metadata(parent).is_ok());
+            if e.kind()==std::io::ErrorKind::NotFound&&parent_accessible{
+                ("missing","文件缺失（可能已被移动或删除），目录记录已保留；可重新扫描此目录或从库中删除。")
+            }else{
+                ("unavailable","文件暂时不可访问（可能磁盘离线、权限不足或路径被占用），目录记录已保留；请恢复后重新扫描此目录。")
+            }
+        };
+        let metadata=match fs::symlink_metadata(&path){
+            Ok(metadata)=>metadata,
+            Err(e)=>{let (state,detail)=classify(&e);return Err(downgrade(state,detail));}
+        };
+        if !metadata.is_file()||is_reparse(&metadata){return Err(format!("「{name}」已变成非普通文件或链接，请重新扫描所在目录。"));}
+        let canonical=match fs::canonicalize(&path){
+            Ok(canonical)=>canonical,
+            Err(e)=>{let (state,detail)=classify(&e);return Err(downgrade(state,detail));}
+        };
+        if canonical!=path{return Err(format!("「{name}」路径发生重定向，请重新扫描所在目录。"));}
         Ok(canonical)
     }
 }
@@ -424,24 +460,6 @@ fn scan(db:&Path,mut job:ImportJob,cancel:&AtomicBool)->Result<(),String> {
     Ok(())
 }
 
-fn remember_path(db:&Path,root:&str)->Result<(),String>{
-    let mut conn=connection(db)?;
-    let tx=conn.transaction().map_err(err)?;
-    tx.execute("INSERT INTO import_history(path,used_at) VALUES(?1,?2) ON CONFLICT(path) DO UPDATE SET used_at=excluded.used_at",params![root,now()]).map_err(err)?;
-    tx.execute("DELETE FROM import_history WHERE path NOT IN (SELECT path FROM import_history ORDER BY used_at DESC,path LIMIT 12)",[]).map_err(err)?;
-    tx.commit().map_err(err)
-}
-fn history(db:&Path)->Result<Vec<String>,String>{
-    let conn=connection(db)?;
-    let mut stmt=conn.prepare("SELECT path FROM import_history ORDER BY used_at DESC,path LIMIT 12").map_err(err)?;
-    let result=stmt.query_map([],|r|r.get(0)).map_err(err)?.collect::<Result<Vec<String>,_>>().map_err(err)?;
-    Ok(result)
-}
-fn preview_and_remember(db:&Path,root:&str)->Result<String,String>{
-    let canonical=preview_root(root)?;
-    remember_path(db,&canonical)?;
-    Ok(canonical)
-}
 fn folder_prefix(folder:Option<&str>)->Result<Option<String>,String>{
     let Some(folder)=folder.filter(|s|!s.is_empty()) else{return Ok(None)};
     let path=Path::new(folder);
@@ -540,12 +558,13 @@ fn search_page(db:&Path,offset:usize,limit:usize,filter:SearchFilter<'_>)->Resul
     // 跨语言扩展只作用于普通文本关键词：同一词的候选之间 OR，词与词之间仍是 AND。
     // 上面的标签/分类/格式/时长/收藏/播放列表等条件各自独立生成，完全不受扩展影响；
     // 所有候选词依旧走绑定参数，不拼进 SQL 文本。
-    // 「含元数据」开启才把路径、标签与内嵌元数据并入可检索文本；关闭时只匹配文件名。
+    // 库内自定义标签（user_metadata.tags_search，SQLite）始终参与关键词检索，不依赖「含元数据」开关；
+    // 「含元数据」开启后再把路径与 WAV/BWF 内嵌元数据并入可检索文本。关闭时仍匹配文件名与库内标签。
     // 拼接的只有固定列名，用户输入仍全部走绑定参数，标签/分类/格式/时长/收藏/播放列表条件也不受影响。
     let searchable=if filter.metadata{
         "a.name || ' ' || a.path || ' ' || COALESCE(m.tags_search,'') || ' ' || COALESCE(a.meta_search,'')"
     }else{
-        "a.name"
+        "a.name || ' ' || COALESCE(m.tags_search,'')"
     };
     let expanded=if filter.multilingual{crate::multilingual::expand_query(&words)}else{words.iter().map(|word|vec![word.to_ascii_lowercase()]).collect::<Vec<Vec<String>>>()};
     for variants in expanded{
@@ -684,9 +703,12 @@ fn check_availability(db:&Path,folder:Option<&str>)->Result<AvailabilityReport,S
         match fs::symlink_metadata(path){
             Err(e)=>{
                 let parent_accessible=path.parent().is_some_and(|parent|fs::metadata(parent).is_ok());
-                let (state,message)=if e.kind()==std::io::ErrorKind::NotFound&&parent_accessible{
-                    report.missing+=1;("missing",format!("文件缺失，目录记录已保留：{e}"))
-                }else{report.unavailable+=1;("unavailable",format!("文件或父目录不可访问，可能离线、移动或权限不足；记录已保留：{e}"))};
+                let not_found=e.kind()==std::io::ErrorKind::NotFound;
+                // 2026-12-15：错误说明改为可操作的中文提示，不再拼接系统原始 os error 文本。
+                let (state,message)=if not_found&&parent_accessible{("missing","文件缺失（可能已被移动或删除），目录记录已保留；可重新扫描此目录或从库中删除。")}
+                else if not_found{("unavailable","文件或父目录暂时不可访问（可能磁盘离线、权限不足或路径被占用），目录记录已保留；请恢复后重新扫描此目录。")}
+                else{("unavailable","文件暂时不可访问（可能磁盘离线、权限不足或路径被占用），目录记录已保留；请恢复后重新扫描此目录。")};
+                if state=="missing"{report.missing+=1;}else{report.unavailable+=1;}
                 conn.execute("UPDATE assets SET status=?1,error=?2 WHERE id=?3",params![state,message,id]).map_err(err)?;
             }
             Ok(metadata)=>{
@@ -778,7 +800,7 @@ fn merge_assets(db:&Path,keep:&str,remove:&[String])->Result<u64,String>{
 }
 
 #[tauri::command]
-pub async fn catalog_preview(root:String,state:tauri::State<'_,CatalogState>)->Result<String,String>{let db=state.inner.db_path.clone();tauri::async_runtime::spawn_blocking(move||preview_and_remember(&db,&root)).await.map_err(err)?}
+pub async fn catalog_preview(root:String)->Result<String,String>{tauri::async_runtime::spawn_blocking(move||preview_root(&root)).await.map_err(err)?}
 #[tauri::command]
 pub async fn catalog_get_items(ids:Vec<String>,state:tauri::State<'_,CatalogState>)->Result<Vec<CatalogItem>,String>{
     if ids.len()>100{return Err("一次最多读取100条素材。".into());}
@@ -823,8 +845,6 @@ pub async fn catalog_set_favorite(state:tauri::State<'_,CatalogState>,id:String,
 pub async fn catalog_set_favorite_group(ids:Vec<String>,group:Option<String>,state:tauri::State<'_,CatalogState>)->Result<u64,String>{let db=state.inner.db_path.clone();tauri::async_runtime::spawn_blocking(move||set_favorite_group(&db,ids,group.as_deref())).await.map_err(err)?}
 #[tauri::command]
 pub async fn catalog_set_tags(state:tauri::State<'_,CatalogState>,id:String,tags:Vec<String>)->Result<(),String>{let db=state.inner.db_path.clone();tauri::async_runtime::spawn_blocking(move||set_tags(&db,&id,tags)).await.map_err(err)?}
-#[tauri::command]
-pub async fn catalog_history(state:tauri::State<'_,CatalogState>)->Result<Vec<String>,String>{let db=state.inner.db_path.clone();tauri::async_runtime::spawn_blocking(move||history(&db)).await.map_err(err)?}
 #[tauri::command]
 pub async fn catalog_folders(state:tauri::State<'_,CatalogState>,library:Option<String>)->Result<Vec<FolderNode>,String>{let db=state.inner.db_path.clone();tauri::async_runtime::spawn_blocking(move||folder_nodes_in_library(&db,library.as_deref())).await.map_err(err)?}
 #[tauri::command]
@@ -887,12 +907,12 @@ mod tests {
         direct(&f,"meta-scan",&AtomicBool::new(false));
         let id=list_page(&f.db,0,100).unwrap().items[0].id.clone();
         {let conn=connection(&f.db).unwrap();conn.execute("UPDATE assets SET meta_search='近场收录 foley_marker' WHERE id=?1",params![id]).unwrap();}
-        // 关闭时只搜文件名：内嵌元数据词与标签词都不命中，名称仍命中。
+        // 关闭时只搜文件名与库内自定义标签：内嵌元数据词仍不命中，标签词始终命中。
         assert_eq!(search_page(&f.db,0,100,SearchFilter{query:Some("foley_marker"),..Default::default()}).unwrap().total,0);
         assert_eq!(search_page(&f.db,0,100,SearchFilter{query:Some("近场收录"),..Default::default()}).unwrap().total,0);
         assert_eq!(search_page(&f.db,0,100,SearchFilter{query:Some("door-close"),..Default::default()}).unwrap().total,1);
         set_tags(&f.db,&id,vec!["门".into()]).unwrap();
-        assert_eq!(search_page(&f.db,0,100,SearchFilter{query:Some("门"),..Default::default()}).unwrap().total,0);
+        assert_eq!(search_page(&f.db,0,100,SearchFilter{query:Some("门"),..Default::default()}).unwrap().total,1);
         assert_eq!(search_page(&f.db,0,100,SearchFilter{query:Some("门"),metadata:true,..Default::default()}).unwrap().total,1);
         // 开启后两个词都命中，名称搜索与注入防护不受影响。
         assert_eq!(search_page(&f.db,0,100,SearchFilter{query:Some("foley_marker"),metadata:true,..Default::default()}).unwrap().total,1);
@@ -903,6 +923,32 @@ mod tests {
         set_tags(&f.db,&id,vec!["门".into()]).unwrap();
         assert_eq!(search_page(&f.db,0,100,SearchFilter{query:Some("foley_marker"),metadata:true,tag:Some("门"),..Default::default()}).unwrap().total,1);
         assert_eq!(search_page(&f.db,0,100,SearchFilter{query:Some("foley_marker"),metadata:true,tag:Some("不存在"),..Default::default()}).unwrap().total,0);
+    }
+    #[test]
+    fn custom_tags_are_stored_searchable_filterable_and_removable_without_touching_audio(){
+        let f=Fixture::new();let _state=f.state();let path=f.audio().join("雨夜.wav");fs::write(&path,wav()).unwrap();let before=fs::read(&path).unwrap();
+        direct(&f,"tag-scan",&AtomicBool::new(false));
+        let id=list_page(&f.db,0,100).unwrap().items[0].id.clone();
+        // 添加自定义标签：写入 SQLite 现有 tags / tags_search，不改动音频文件本身。
+        set_tags(&f.db,&id,vec!["雨声".into(),"自定义标签".into()]).unwrap();
+        assert_eq!(fs::read(&path).unwrap(),before,"标签只存库内，不写文件元数据");
+        let item=&list_page(&f.db,0,100).unwrap().items[0];assert_eq!(item.tags,vec!["雨声","自定义标签"]);
+        // 默认检索（含元数据关闭）也能按标签命中，并可与文件名、标签筛选叠加。
+        assert_eq!(search_page(&f.db,0,100,SearchFilter{query:Some("自定义标签"),..Default::default()}).unwrap().total,1);
+        assert_eq!(search_page(&f.db,0,100,SearchFilter{query:Some("雨声"),..Default::default()}).unwrap().total,1);
+        assert_eq!(search_page(&f.db,0,100,SearchFilter{query:Some("雨夜"),..Default::default()}).unwrap().total,1);
+        assert_eq!(search_page(&f.db,0,100,SearchFilter{tag:Some("自定义标签"),..Default::default()}).unwrap().total,1);
+        assert_eq!(search_page(&f.db,0,100,SearchFilter{query:Some("不存在词"),..Default::default()}).unwrap().total,0);
+        // 删除一个标签后，该词不再命中；另一个保留。
+        set_tags(&f.db,&id,vec!["雨声".into()]).unwrap();
+        assert_eq!(search_page(&f.db,0,100,SearchFilter{query:Some("自定义标签"),..Default::default()}).unwrap().total,0);
+        assert_eq!(search_page(&f.db,0,100,SearchFilter{query:Some("雨声"),..Default::default()}).unwrap().total,1);
+        assert_eq!(search_page(&f.db,0,100,SearchFilter{tag:Some("自定义标签"),..Default::default()}).unwrap().total,0);
+        // 清空标签后列表回到无标签状态，音频文件始终不变。
+        set_tags(&f.db,&id,vec![]).unwrap();
+        let cleared=&list_page(&f.db,0,100).unwrap().items[0];assert!(cleared.tags.is_empty());
+        assert_eq!(search_page(&f.db,0,100,SearchFilter{query:Some("雨声"),..Default::default()}).unwrap().total,0);
+        assert_eq!(fs::read(&path).unwrap(),before);
     }
     #[test]
     fn metadata_text_extracts_bwf_fields_and_skips_non_wav(){
@@ -1115,6 +1161,31 @@ mod tests {
         assert!(state.resolve_asset(&item.path).is_err());assert!(state.resolve_asset("unknown").is_err());
         fs::rename(f.audio().join("播放.wav"),f.audio().join("移走.wav")).unwrap();assert!(state.resolve_asset(&item.id).is_err());
     }
+    // 2026-12-15：解析时发现文件已不在（NotFound 且父目录可访问）→ 就地降级为 missing，返回带文件名与补救办法的提示，
+    // 不把 os error 2 直接抛给界面；目录记录、收藏、ID 保留，文件放回后「检查可用性」可恢复。
+    #[test]
+    fn unresolved_missing_file_marks_catalog_missing_and_returns_actionable_message(){
+        let f=Fixture::new();let state=f.state();f.wav("失联.wav");direct(&f,"resolve-missing",&AtomicBool::new(false));
+        let item=list_page(&f.db,0,100).unwrap().items.remove(0);set_favorite(&f.db,&item.id,true).unwrap();
+        let parked=f.root.join("parked.wav");fs::rename(f.audio().join("失联.wav"),&parked).unwrap();
+        let message=state.resolve_asset(&item.id).unwrap_err();
+        assert!(message.contains("失联.wav")&&message.contains("文件缺失")&&message.contains("重新扫描"),"{message}");
+        assert!(!message.contains("os error")&&!message.contains("系统找不到"),"{message}");
+        let after=list_page(&f.db,0,100).unwrap().items.remove(0);
+        assert_eq!(after.status,"missing");assert_eq!(after.path,item.path);assert!(after.favorite);
+        let detail=after.error.unwrap();assert!(detail.contains("文件缺失")&&!detail.contains("os error"),"{detail}");
+        // 已降级后再次解析直接给出缺失提示，不再触发文件系统错误。
+        assert!(state.resolve_asset(&item.id).unwrap_err().contains("文件缺失"));
+        // 「隐藏不可用素材」只看 status='ready'，失联行随之隐藏。
+        assert_eq!(search_page(&f.db,0,100,SearchFilter{ready_only:true,..Default::default()}).unwrap().total,0);
+        // 文件回到原位（元数据不变）后，检查可用性恢复 ready，ID、收藏与解析结果保持一致。
+        fs::rename(&parked,f.audio().join("失联.wav")).unwrap();
+        let report=state.with_idle(|db|check_availability(db,None)).unwrap();
+        assert_eq!((report.checked,report.available,report.missing),(1,1,0));
+        let restored=list_page(&f.db,0,100).unwrap().items.remove(0);
+        assert_eq!(restored.id,item.id);assert_eq!(restored.status,"ready");assert!(restored.error.is_none());assert!(restored.favorite);
+        assert_eq!(state.resolve_asset(&item.id).unwrap(),fs::canonicalize(f.audio().join("失联.wav")).unwrap());
+    }
     #[test]
     fn folder_tree_preserves_original_ancestors_and_scope_boundaries(){
         let f=Fixture::new();let _state=f.state();
@@ -1135,13 +1206,31 @@ mod tests {
         assert_eq!(list_page(&f.db,0,100).unwrap().total,3);
     }
     #[test]
-    fn checked_path_history_is_unique_bounded_and_persistent(){
-        let f=Fixture::new();let state=f.state();let mut checked=Vec::new();
-        for i in 0..14{let path=f.audio().join(format!("history-{i:02}"));fs::create_dir_all(&path).unwrap();checked.push(preview_and_remember(&f.db,path.to_str().unwrap()).unwrap());}
-        assert_eq!(history(&f.db).unwrap().len(),12);assert_eq!(history(&f.db).unwrap()[0],checked[13]);
-        preview_and_remember(&f.db,&checked[4]).unwrap();let recent=history(&f.db).unwrap();assert_eq!(recent[0],checked[4]);assert_eq!(recent.iter().filter(|p|**p==checked[4]).count(),1);
-        assert!(preview_and_remember(&f.db,"relative-path").is_err());assert_eq!(history(&f.db).unwrap(),recent);
-        drop(state);let _reopened=f.state();assert_eq!(history(&f.db).unwrap(),recent);
+    fn preview_no_longer_records_path_history_and_legacy_table_is_dropped(){
+        let f=Fixture::new();let state=f.state();
+        // 预览仍校验目录并返回规范路径，但不再写任何路径历史。
+        let dir=f.audio().join("remembered-before");fs::create_dir_all(&dir).unwrap();
+        let checked=preview_root(dir.to_str().unwrap()).unwrap();
+        assert_eq!(checked,path_string(&fs::canonicalize(&dir).unwrap()).unwrap());
+        assert!(preview_root("relative-path").is_err());
+        let has_table=|db:&Path|->bool{
+            let conn=connection(db).unwrap();
+            conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='import_history')",[],|r|r.get::<_,bool>(0)).unwrap()
+        };
+        assert!(!has_table(&f.db));
+        // 旧库里遗留的 import_history 在下次打开时被清掉，其他表不受影响。
+        drop(state);
+        let conn=connection(&f.db).unwrap();
+        conn.execute_batch("CREATE TABLE import_history (path TEXT PRIMARY KEY, used_at TEXT NOT NULL);
+            INSERT INTO import_history(path,used_at) VALUES('C:\\legacy\\path','1');").unwrap();
+        drop(conn);
+        assert!(has_table(&f.db));
+        let reopened=f.state();
+        assert!(!has_table(&f.db));
+        let meta_count:i64=connection(&f.db).unwrap().query_row("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='meta'",[],|r|r.get(0)).unwrap();
+        assert_eq!(meta_count,1);
+        drop(reopened);
+        assert!(preview_root(dir.to_str().unwrap()).is_ok());
     }
     #[test]
     #[cfg(windows)]

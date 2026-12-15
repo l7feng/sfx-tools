@@ -11,8 +11,22 @@ export type AnalysisStatus={running:boolean;total:number;done:number;failed:numb
 export type CatalogPage={items:CatalogAsset[];total:number};
 export type FolderNode={path:string;parent:string|null;name:string;count:number};
 export function displayPath(path:string){return path.startsWith('\\\\?\\UNC\\')?'\\\\'+path.slice(8):path.startsWith('\\\\?\\')?path.slice(4):path;}
+/** 素材所在的文件夹（保留后端存储的路径写法，显示时再走 displayPath）。
+ *  用于「重新扫描此目录」「检查此目录可用性」：与目录树节点、catalog_start / catalog_check_availability 的 folder 参数一致。 */
+export function parentFolder(path:string):string|null{
+ let trimmed=path.trim();
+ if(!trimmed)return null;
+ // 去掉末尾多余的分隔符（`C:\`、`\\?\E:\` 这类根目录保留原样，下面原样返回）。
+ while(trimmed.length>1&&/[\\/]$/.test(trimmed)&&!/^[A-Za-z]:[\\/]$/.test(trimmed)&&!/^\\\\\?\\[A-Za-z]:[\\/]$/.test(trimmed))trimmed=trimmed.slice(0,-1);
+ const cut=Math.max(trimmed.lastIndexOf('\\'),trimmed.lastIndexOf('/'));
+ if(cut<0)return null;
+ let parent=trimmed.slice(0,cut);
+ if(/^[A-Za-z]:$/.test(parent)||/^\\\\\?\\[A-Za-z]:$/.test(parent))parent+='\\';
+ else if(!parent||parent==='\\'||parent==='/'||parent==='\\\\?\\UNC'||parent==='\\\\?'||parent==='\\\\?\\')return null;
+ return parent;
+}
 export type ImportJob={id:string;root:string;status:string;discovered:number;processed:number;added:number;updated:number;removed:number;skipped:number;failed:number;error:string|null;library?:'sound'|'music'};
-export const jobLabels:Record<string,string>={queued:'等待中',running:'扫描中',completed:'完成',completed_with_errors:'完成（有失败项）',cancelled:'已取消',interrupted:'重启中断',failed:'失败',cancelling:'正在取消'};
+export const jobLabels:Record<string,string>={queued:'等待中',running:'扫描中',completed:'完成',completed_with_errors:'已结束 · 有文件未导入',cancelled:'已取消',interrupted:'重启中断',failed:'失败',cancelling:'正在取消'};
 export const resumable=(job:ImportJob)=>['cancelled','interrupted','failed','completed_with_errors'].includes(job.status);
 export function filterPage(items:CatalogAsset[],query:string,format:string){
  const words=query.trim().toLowerCase().split(/\s+/).filter(Boolean);

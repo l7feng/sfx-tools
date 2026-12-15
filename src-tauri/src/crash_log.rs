@@ -10,10 +10,9 @@
 
 use std::io::Write;
 
+/// 2026-12-15：日志跟着存储布局走，默认落在 `D:\Apps\sfxtools\data\logs\crash.log`（随 data 目录自定义）。
 fn log_dir() -> Result<std::path::PathBuf, String> {
-    let base = std::env::var("APPDATA")
-        .map_err(|_| "读不到 APPDATA，无法确定崩溃日志目录。".to_string())?;
-    let dir = std::path::Path::new(&base).join("sfx-tools");
+    let dir = crate::storage::logs_dir();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     Ok(dir)
 }
@@ -41,7 +40,7 @@ fn append_in(dir: &std::path::Path, text: &str) -> Result<String, String> {
     Ok(path.to_string_lossy().to_string())
 }
 
-/// 追加一条日志到 `%APPDATA%\sfx-tools\crash.log`，返回最终路径（供界面显示「日志已写到 …」）。
+/// 追加一条日志到 `data\logs\crash.log`，返回最终路径（供界面显示「日志已写到 …」）。
 pub fn append(text: &str) -> Result<String, String> {
     append_in(&log_dir()?, text)
 }

@@ -23,7 +23,7 @@ def backup(source: Path, output: Path):
             if integrity != "ok" or target.execute("PRAGMA foreign_key_check").fetchall():
                 raise ValueError("备份完整性校验未通过，请保留失败文件调查")
             counts = {}
-            for name in ("assets", "jobs", "user_metadata", "asset_fingerprints", "import_history"):
+            for name in ("assets", "jobs", "user_metadata", "asset_fingerprints"):
                 exists = target.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone()
                 if exists:
                     counts[name] = target.execute(f'SELECT COUNT(*) FROM "{name}"').fetchone()[0]
@@ -40,7 +40,7 @@ def backup(source: Path, output: Path):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--source", type=Path, default=Path(os.environ["LOCALAPPDATA"]) / "local.soundworkbench.desktop/catalog.sqlite")
+    parser.add_argument("--source", type=Path, default=Path(os.environ.get("SFXTOOLS_BASE", r"D:\sfxtools")) / "library" / "catalog.sqlite")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     print(json.dumps(backup(args.source, args.output), ensure_ascii=False))
