@@ -1,5 +1,7 @@
 ﻿param([ValidateSet('check','test','build','dev')][string]$Action='check')
 $ErrorActionPreference='Stop'
+# 脚本位于 scripts\，仓库根为其上一级；后续 npm/cargo 命令与产物路径都以仓库根为准。
+$RepoRoot=Split-Path -Parent $PSScriptRoot
 $env:CARGO_HOME='D:/Ai-Files/Tools/BuildEnv/sfx-tools-rust/cargo'
 $env:RUSTUP_HOME='D:/Ai-Files/Tools/BuildEnv/sfx-tools-rust/rustup'
 $env:PATH="$env:CARGO_HOME/bin;$env:PATH"
@@ -27,7 +29,7 @@ if(!$vcvars){throw '未找到 MSVC vcvars64.bat（需要 VS 2022 Build Tools 的
 cmd /c "call `"$vcvars`" >nul 2>&1 & set" | ForEach-Object { if($_ -match '^([A-Za-z_][A-Za-z0-9_]*)=(.*)$'){ Set-Item -Path "env:$($Matches[1])" -Value $Matches[2] } }
 if(-not (Get-Command cl.exe -ErrorAction SilentlyContinue)){throw '加载 MSVC 环境后仍找不到 cl.exe。'}
 if(-not (Get-Command link.exe -ErrorAction SilentlyContinue)){throw '加载 MSVC 环境后仍找不到 link.exe。'}
-Set-Location $PSScriptRoot
+Set-Location $RepoRoot
 $rustc="$env:CARGO_HOME/bin/rustc.exe"
 $cargo="$env:CARGO_HOME/bin/cargo.exe"
 if(!(Test-Path $rustc) -or !(Test-Path $cargo)){throw 'Rust安装未完成。'}
@@ -46,7 +48,7 @@ if($Action -eq 'check'){
     & $cargo test --manifest-path src-tauri/Cargo.toml
 }elseif($Action -eq 'build'){
     # 人类已授权：只结束核对为本工程EXE的进程，其他应用不在范围内。
-    $workbenchExe=[IO.Path]::GetFullPath((Join-Path $PSScriptRoot 'src-tauri/target/debug/sfx-tools.exe'))
+    $workbenchExe=[IO.Path]::GetFullPath((Join-Path $RepoRoot 'src-tauri/target/debug/sfx-tools.exe'))
     Get-Process sfx-tools -ErrorAction SilentlyContinue | Where-Object {[string]::Equals($_.Path,$workbenchExe,[StringComparison]::OrdinalIgnoreCase)} | Stop-Process -Force -ErrorAction Stop
     $runtimeFfmpeg=Get-Command ffmpeg -ErrorAction SilentlyContinue
     if($runtimeFfmpeg){$env:SW_FFMPEG_PATH=$runtimeFfmpeg.Source}

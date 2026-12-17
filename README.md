@@ -76,10 +76,10 @@
 
 ### 开发模式
 
-- `start-dev.cmd --check`：只加载环境并检查 `cl.exe`、`link.exe`、`rustc.exe`、`cargo`，不启动应用。
-- `start-dev.cmd`：加载 MSVC 环境并执行 `npm run tauri dev`，启动 Vite（`127.0.0.1:5173`）与原生调试窗口。
-- `preview.cmd`（或 `npm run dev`）：仅启动 Vite 浏览器预览，打开 `http://127.0.0.1:5173/`（素材库页面为 `?catalog`）。浏览器里没有 Tauri 原生命令，素材库、波形、播放与拖出等能力需在原生窗口中使用。
-- 调试产物位于 `src-tauri/target/debug/sfx-tools.exe`，可用 `verify.ps1 -Action build` 构建。
+- `scripts/start-dev.cmd --check`：只加载环境并检查 `cl.exe`、`link.exe`、`rustc.exe`、`cargo`，不启动应用。
+- `scripts/start-dev.cmd`：加载 MSVC 环境并执行 `npm run tauri dev`，启动 Vite（`127.0.0.1:5173`）与原生调试窗口。
+- `scripts/preview.cmd`（或 `npm run dev`）：仅启动 Vite 浏览器预览，打开 `http://127.0.0.1:5173/`（素材库页面为 `?catalog`）。浏览器里没有 Tauri 原生命令，素材库、波形、播放与拖出等能力需在原生窗口中使用。
+- 调试产物位于 `src-tauri/target/debug/sfx-tools.exe`，可用 `scripts/verify.ps1 -Action build` 构建。
 - 本机同一时间只允许一个 SFX Tools 实例打开同一份素材库（启动锁），旧版本仍在运行时会提示先关闭。
 
 ## 开发与构建
@@ -92,7 +92,7 @@
 - MSVC C++ 生成工具与 Windows SDK（VS 2022 Build Tools 或 Visual Studio，需提供 `cl.exe`、`link.exe`）。
 - 可选外部依赖：FFmpeg（批量转换/保调变速/部分 Python 桥）、Python 3.12（本地授权开发服务与 AI 桥）、本地 ONNX 模型（CLAP 语义检索/音频-文本）。
 
-本机的 `start-dev.cmd` 与 `verify.ps1` 内置了便携工具链路径：`CARGO_HOME=D:\Ai-Files\Tools\BuildEnv\sfx-tools-rust\cargo`、`RUSTUP_HOME=D:\Ai-Files\Tools\BuildEnv\sfx-tools-rust\rustup`，并按 `vswhere` → `D:\Ai-Files\Tools\BuildEnv\vs2022-cpp` → `C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools` 的顺序寻找 `vcvars64.bat`；`verify.ps1` 还会严格校验 `rustc` 为 `release: 1.99.1` / `host: x86_64-pc-windows-msvc` 并禁用自动安装。**换到其他机器时**请把 Rust 工具链装到对应位置并修改脚本中的路径，或自行加载 MSVC 环境后直接使用下方的 npm / tauri 命令。
+本机的 `scripts/start-dev.cmd` 与 `scripts/verify.ps1` 内置了便携工具链路径：`CARGO_HOME=D:\Ai-Files\Tools\BuildEnv\sfx-tools-rust\cargo`、`RUSTUP_HOME=D:\Ai-Files\Tools\BuildEnv\sfx-tools-rust\rustup`，并按 `vswhere` → `D:\Ai-Files\Tools\BuildEnv\vs2022-cpp` → `C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools` 的顺序寻找 `vcvars64.bat`；`scripts/verify.ps1` 还会严格校验 `rustc` 为 `release: 1.99.1` / `host: x86_64-pc-windows-msvc` 并禁用自动安装。**换到其他机器时**请把 Rust 工具链装到对应位置并修改脚本中的路径，或自行加载 MSVC 环境后直接使用下方的 npm / tauri 命令。
 
 ### 常用命令
 
@@ -101,18 +101,18 @@
 | `npm install` | 安装前端依赖 |
 | `npm test` | 运行 `test/*.test.ts` 前端单测（`node --experimental-strip-types --test`） |
 | `npm run build` | `tsc && vite build`，类型检查并构建前端到 `dist/` |
-| `npm run tauri dev` 或 `start-dev.cmd` | 启动开发模式原生窗口 |
+| `npm run tauri dev` 或 `scripts/start-dev.cmd` | 启动开发模式原生窗口 |
 | `npm run tauri -- build --no-bundle` | 构建 release 单文件 `src-tauri/target/release/sfx-tools.exe`（不生成安装包） |
-| `powershell -ExecutionPolicy Bypass -File ./verify.ps1 -Action check` | `npm run build` + `cargo check` |
-| `powershell -ExecutionPolicy Bypass -File ./verify.ps1 -Action test` | `cargo test` |
-| `powershell -ExecutionPolicy Bypass -File ./verify.ps1 -Action build` | 构建 debug/no-bundle（构建前只结束路径匹配的本工程 debug exe） |
+| `powershell -ExecutionPolicy Bypass -File ./scripts/verify.ps1 -Action check` | `npm run build` + `cargo check` |
+| `powershell -ExecutionPolicy Bypass -File ./scripts/verify.ps1 -Action test` | `cargo test` |
+| `powershell -ExecutionPolicy Bypass -File ./scripts/verify.ps1 -Action build` | 构建 debug/no-bundle（构建前只结束路径匹配的本工程 debug exe） |
 | `powershell -ExecutionPolicy Bypass -File ./scripts/release.ps1 -Version X.Y.Z` | 按发版规程：同步版本号 → 前端/Rust 测试 → 低优先级 release 构建 → 校验日志/版本/SHA256/关键标识 → 备份旧稳定版 → 更新 `D:\Apps\sfxtools\app` 与快捷方式校验 → 回报（`-SkipTests` 可复用已通过测试，`-SkipDeploy` 只构建校验，`-GitCommit` 在有 `.git` 时提交并打 `vX.Y.Z` 标签；详见脚本帮助） |
-| `powershell -ExecutionPolicy Bypass -File ./verify.ps1 -Action dev` | 启动开发模式 |
+| `powershell -ExecutionPolicy Bypass -File ./scripts/verify.ps1 -Action dev` | 启动开发模式 |
 
 ### 测试说明
 
 - 前端单测位于 `test/*.test.ts`，覆盖列布局与默认列序迁移、收藏导出状态/文案、搜索范围、目录树点击与筛选、偏好与音量迁移、统一处理结果通道/声道收敛、波形数据反转预览、失联补救与任务中心状态、`closest` 判空兼容等；当前 12 个文件、66 项用例。
-- Rust 单测位于 `src-tauri/src/*.rs`（`#[cfg(test)]` 模块），用 `verify.ps1 -Action test`、`scripts/release.ps1` 或 `cargo test` 运行；当前 **252 通过 / 2 失败 / 7 忽略**。2 项失败均为 `licensing` 的 Python 互操作测试，硬编码了 `%LOCALAPPDATA%\Programs\Python\Python312\python.exe` 路径，本机该路径不存在时会报找不到路径（与功能改动无关）；另有个别 `model_download` 回环用例依赖本机 curl，网络抖动时偶发失败，重跑即可。`cargo test` 前如缺少 `build\s1-samples\` 合成夹具，先运行 `tools/generate-fixtures.ps1`（需要本机 FFmpeg/FFprobe）。
+- Rust 单测位于 `src-tauri/src/*.rs`（`#[cfg(test)]` 模块），用 `scripts/verify.ps1 -Action test`、`scripts/release.ps1` 或 `cargo test` 运行；当前 **252 通过 / 2 失败 / 7 忽略**。2 项失败均为 `licensing` 的 Python 互操作测试，硬编码了 `%LOCALAPPDATA%\Programs\Python\Python312\python.exe` 路径，本机该路径不存在时会报找不到路径（与功能改动无关）；另有个别 `model_download` 回环用例依赖本机 curl，网络抖动时偶发失败，重跑即可。`cargo test` 前如缺少 `build\s1-samples\` 合成夹具，先运行 `tools/generate-fixtures.ps1`（需要本机 FFmpeg/FFprobe）。
 - `tests/` 下是迁移前的历史验收脚本（`.mjs`、`.py`），未接入 `npm test`；`tools/` 下是辅助工具（合成样本生成、目录库备份、语义评测脚手架、本地授权开发服务）。
 
 ### 版本记录
@@ -207,10 +207,11 @@ sfx-tools/
 │  ├─ images/                    # 本 README 使用的界面截图
 │  └─ development-log.md         # 旧版 README 归档
 ├─ scripts/
-│  └─ release.ps1                # 发版脚本：版本同步 → 测试 → 低优先级 release 构建 → 校验 → 备份 → 更新稳定版
-├─ start-dev.cmd                 # 开发启动器（探测 MSVC 环境后运行 tauri dev；桌面「SFX Tools」快捷方式指向它）
-├─ preview.cmd                   # 浏览器预览
-├─ verify.ps1                    # check / test / build / dev 验证入口
+│  ├─ release.ps1                # 发版脚本：版本同步 → 测试 → 低优先级 release 构建 → 校验 → 备份 → 更新稳定版
+│  ├─ start-dev.cmd              # 开发启动器（探测 MSVC 环境后运行 tauri dev；源码调试手动运行，桌面快捷方式指向稳定版 exe）
+│  ├─ preview.cmd                # 浏览器预览
+│  └─ verify.ps1                 # check / test / build / dev 验证入口
+├─ Temp/                         # 本地临时工作区（.gitignore 忽略，仅占位 .gitkeep，不入库）
 ├─ AGENTS.md                     # 协作约定与「发版规程」（含机器纪律、数据路径、回滚）
 ├─ CHANGELOG.md                  # 逐版变更记录（0.2.0 起版本小节 + 历史表）
 ├─ THIRD-PARTY-NOTICES.md        # 第三方组件许可说明（工作稿）

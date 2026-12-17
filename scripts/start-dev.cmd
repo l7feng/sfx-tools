@@ -44,7 +44,7 @@ if errorlevel 1 goto :no_link
 where rustc.exe >nul 2>&1
 if errorlevel 1 goto :no_rustc
 
-cd /d "%~dp0"
+cd /d "%~dp0.."
 if /i "%~1"=="--check" goto :env_check
 
 title SFX Tools - dev (source)

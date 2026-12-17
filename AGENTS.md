@@ -16,12 +16,18 @@
 - 引导配置固定为 `D:\Apps\sfxtools\data\storage.json`；自定义 `data / library / waveforms / clips` 路径保存后**下次启动生效**，不自动搬数据。
 - 兼容入口：`D:\sfxtools` 已改为指向 `D:\Apps\sfxtools` 的 Junction，只为接住旧脚本/旧文档里的绝对路径，不要在它下面新建文件。
 - 旧版数据只在迁移时**复制**读取：`%LOCALAPPDATA%\local.sfxtools.desktop`、`%APPDATA%\sfx-tools`、旧 exe 目录、junction `D:\My-Software\Tools\SFX Tools` 与旧备份已于 2026-12-15 经用户确认清理，不再保留回滚副本；首次迁移结果 `D:\Apps\sfxtools\data\migration-report.json` 仍由程序读写（设置页展示），不要删除。
-- 稳定版安装位置 `D:\Apps\sfxtools\app\`：`SFX Tools.exe`、`README.md`、`sfx-tools.ico`、`SHA256SUMS.txt`；桌面只有「SFX Tools」一个快捷方式，指向它（与 `D:\Ai-Files\Tools\DesktopShortcuts\shortcuts.json` 一致）。原「SFX Tools（稳定版）」重复快捷方式、「SFX Tools」源码快捷版及两端 `src-tauri\target\debug` 构建产物已于 2026-12-16 取消并清理；源码调试只能手动运行 `start-dev.cmd`。稳定版与 debug 共用启动锁，不能同时打开。
+- 稳定版安装位置 `D:\Apps\sfxtools\app\`：`SFX Tools.exe`、`README.md`、`sfx-tools.ico`、`SHA256SUMS.txt`；桌面只有「SFX Tools」一个快捷方式，指向它（与 `D:\Ai-Files\Tools\DesktopShortcuts\shortcuts.json` 一致）。原「SFX Tools（稳定版）」重复快捷方式、「SFX Tools」源码快捷版及两端 `src-tauri\target\debug` 构建产物已于 2026-12-16 取消并清理；源码调试只能手动运行 `scripts\start-dev.cmd`。稳定版与 debug 共用启动锁，不能同时打开。
+
+## 仓库根目录约定
+
+- 根目录只放工程配置与文档：`.gitignore`、`package.json`、`package-lock.json`、`tsconfig.json`、`index.html`、`rust-toolchain.toml`、`README.md`、`CHANGELOG.md`、`AGENTS.md`、`THIRD-PARTY-NOTICES.md`，以及两个被 Rust 编译期 `include_str!` 嵌入的 Python 桥（`ai_bridge.py`、`audio_text_bridge.py`）。不往根目录新增零散脚本、日志或临时文件。
+- 入口与维护脚本一律放 `scripts/`：`start-dev.cmd`（开发启动）、`preview.cmd`（浏览器预览）、`verify.ps1`（check/test/build/dev 验证）、`release.ps1`（发版）；辅助工具放 `tools/`。
+- 一次性产物、实验脚本、临时日志放 `Temp/`：已在 `.gitignore` 忽略（只保留占位 `Temp/.gitkeep`），不入库，可随时清空；需要跨机共享的文件不要放这里。
 
 ## 常用验证命令
 
 - 前端：`npm test`（`node --experimental-strip-types --test "test/*.test.ts"`）、`npx tsc --noEmit`、`npm run build`（`tsc && vite build`）。
-- Rust：`cargo test --manifest-path src-tauri/Cargo.toml --no-fail-fast`（通过 `verify.ps1 -Action test` 或 `scripts/release.ps1` 自动加载 MSVC/Rust 环境）。
+- Rust：`cargo test --manifest-path src-tauri/Cargo.toml --no-fail-fast`（通过 `scripts\verify.ps1 -Action test` 或 `scripts\release.ps1` 自动加载 MSVC/Rust 环境）。
 - 测试夹具：`build/s1-samples/` 由 `tools/generate-fixtures.ps1` 用本机 FFmpeg 生成；缺失时部分 Rust 测试会失败，先运行该脚本（可重建，测试后可按需清理 `build\`）。
 - 当前基线（2026-12-15，v0.2.2）：前端 12 个文件 / 66 项全过；Rust 252 通过 / 2 失败 / 7 忽略。2 项失败固定为 `licensing::tests::licensing_python_cng_interop_tamper_device_and_expiry` 与 `licensing::tests::licensing_loopback_account_activation_and_refund_roundtrip`（硬编码 `%LOCALAPPDATA%\Programs\Python\Python312\python.exe`，本机无该路径）；若出现其他失败（包括 `model_download` 依赖回环/curl 的偶发网络失败），先重跑该用例确认，发布前必须清零非已知失败。7 项 `ignored` 需要真实 FFmpeg/Python/长耗时环境。
 - 每次功能/修复提交都应同步更新 `README.md` 里的测试口径与版本号（若变更）。

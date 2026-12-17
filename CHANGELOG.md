@@ -2,6 +2,13 @@
 
 > 2026-11-09 建立。自 `0.2.0` 起采用「最新版本小节 + 历史版本表」：发布稳定版时先在顶部新增 `## [x.y.z] - YYYY-MM-DD` 小节，写清新增/优化/修复与验证要点，版本号以 `package.json`（与 `src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json` 同步）为准；`0.1.60` 及更早的逐版记录保留在下方历史表归档。当前仓库目录不带 `.git`，版本规则与发布流程见 [`AGENTS.md`](AGENTS.md)「发版规程」与 `scripts/release.ps1`；有 git 且获授权时按规程提交并打 `vX.Y.Z` 标签。建立前的逐版说明回溯以本文件与知识库 `Documentation.md` 为准；0.1.21–0.1.27 曾长期只出 EXE、在工作区累积，已于 2026-11-10 分三批提交并推送，逐版内容见 `HANDOVER.md` 与知识库 `Documentation.md`。
 
+## [未发布] - 2026-12-18
+
+### 整理
+
+- **根目录收口**：入口脚本 `verify.ps1`、`start-dev.cmd`、`preview.cmd` 从根目录移入 `scripts/`（与 `release.ps1` 同处），脚本内部的工作目录/产物路径改为回退到仓库根（`verify.ps1` 新增 `$RepoRoot`，两个 cmd 的 `cd /d` 改为 `%~dp0..`）；README、AGENTS.md 内的调用路径同步更新。
+- **临时工作区**：新增 `Temp/`（仅占位 `.gitkeep`），`.gitignore` 以 `Temp/*` + `!Temp/.gitkeep` 忽略其内容；AGENTS.md 新增「仓库根目录约定」：根目录只留工程配置、文档与两个编译期嵌入的 Python 桥，入口脚本进 `scripts/`，辅助工具进 `tools/`，一次性产物进 `Temp/`。
+
 ## [0.2.3] - 2026-12-15
 
 按发版规程以 PATCH 升版（0.2.2 → 0.2.3），把运行数据根从 `D:\sfxtools` 迁到两层结构 `D:\Apps\sfxtools`。
