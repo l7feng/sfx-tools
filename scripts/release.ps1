@@ -1,4 +1,4 @@
-#requires -Version 5.1
+﻿#requires -Version 5.1
 <#
 .SYNOPSIS
     Headless, low-priority release pipeline for SFX Tools (Windows PowerShell 5.1+).
@@ -190,6 +190,24 @@ Say ("[env] vcvars={0}" -f $script:VcVars)
 
 $npmCmd = (Get-Command npm.cmd -ErrorAction Stop).Source
 Say ("[env] npm={0}" -f $npmCmd)
+# licensing 互操作测试要真实 Python 3.12：沿用外部已设的 SFX_PYTHON312，否则用 py 启动器/标准安装位置探测。
+if (-not $env:SFX_PYTHON312) {
+    $pythonCandidates = @()
+    $launcher = Get-Command py.exe -ErrorAction SilentlyContinue
+    if ($launcher) {
+        $resolved = & $launcher.Source -3.12 -c "import sys;print(sys.executable)" 2>$null
+        if ($LASTEXITCODE -eq 0 -and $resolved) { $pythonCandidates += $resolved }
+    }
+    $pythonCandidates += @(
+        (Join-Path $env:LOCALAPPDATA 'Programs/Python/Python312/python.exe'),
+        (Join-Path $env:ProgramFiles 'Python312/python.exe')
+    )
+    foreach ($candidate in $pythonCandidates) {
+        if ($candidate -and (Test-Path -LiteralPath $candidate)) { $env:SFX_PYTHON312 = $candidate; break }
+    }
+}
+if ($env:SFX_PYTHON312) { Say ("[env] python312={0}" -f $env:SFX_PYTHON312) }
+else { Say '[env] python312: not found; licensing interop tests will fail (set SFX_PYTHON312).' }
 
 function Show-LogTail {
     param([string]$Path, [int]$Lines = 30)
@@ -223,6 +241,7 @@ function Invoke-LowPriority {
         $lines.Add(('set "PATH={0}\bin;%PATH%"' -f $script:CargoHome))
         $lines.Add('set "SW_FFMPEG_PATH="')
         $lines.Add('set "SOUND_WORKBENCH_FFMPEG="')
+        if ($env:SFX_PYTHON312) { $lines.Add(('set "SFX_PYTHON312={0}"' -f $env:SFX_PYTHON312)) }
         $lines.Add('set "CARGO_TERM_COLOR=never"')
     }
     $lines.Add(('cd /d "{0}"' -f $Repo))
@@ -338,27 +357,17 @@ if (-not $SkipTests) {
         Show-LogTail $r.Err
         throw ("Rust tests did not produce a result summary (exit={0})." -f $r.ExitCode)
     }
-    $allowed = @(
-        'licensing::tests::licensing_python_cng_interop_tamper_device_and_expiry',
-        'licensing::tests::licensing_loopback_account_activation_and_refund_roundtrip'
-    )
-    $unexpected = @($failedNames | Where-Object { $allowed -notcontains $_ })
-    if ($unexpected.Count -gt 0) {
-        Show-LogTail $r.Log
-        Show-LogTail $r.Err
-        throw ("Unexpected Rust test failures: {0}" -f ($unexpected -join ', '))
-    }
     if ($summaryFailed -ne $failedNames.Count) {
         Show-LogTail $r.Log
         Show-LogTail $r.Err
         throw ("Could not reconcile failed count: summary={0}, names={1}, exit={2}" -f $summaryFailed, $failedNames.Count, $r.ExitCode)
     }
-    if ($summaryFailed -gt 0) {
-        if ($r.ExitCode -eq 0) { throw 'Rust test summary reports failures but exit code is 0.' }
-        Say ("[tests] rust: only known environment failures (missing local Python312): {0}" -f ($failedNames -join ', '))
-    } else {
-        Assert-ExitZero $r
+    if ($failedNames.Count -gt 0) {
+        Show-LogTail $r.Log
+        Show-LogTail $r.Err
+        throw ("Rust test failures: {0}" -f ($failedNames -join ', '))
     }
+    Assert-ExitZero $r
 } else {
     Say '[tests] skipped (-SkipTests)'
 }

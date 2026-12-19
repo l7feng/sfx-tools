@@ -2,7 +2,7 @@
 
 > 面向音效与音乐素材的 Windows 本地工作台：按原路径索引本地素材，提供搜索筛选、波形试听与片段拖出、标签/收藏/播放列表、BPM/调性估算、音频工具与收藏导出；不搬移、不改写源音频。
 
-当前版本：`0.2.3`（以 `package.json`、`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json` 三处为准） · 技术栈：Tauri 2 + React 19 + TypeScript + Rust · 数据全部保存在本机 SQLite，无需额外数据库服务。
+当前版本：`0.2.4`（以 `package.json`、`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json` 三处为准） · 技术栈：Tauri 2 + React 19 + TypeScript + Rust · 数据全部保存在本机 SQLite，无需额外数据库服务。
 
 ![SFX Tools 主界面](docs/images/main-window.png)
 
@@ -112,7 +112,7 @@
 ### 测试说明
 
 - 前端单测位于 `test/*.test.ts`，覆盖列布局与默认列序迁移、收藏导出状态/文案、搜索范围、目录树点击与筛选、偏好与音量迁移、统一处理结果通道/声道收敛、波形数据反转预览、失联补救与任务中心状态、`closest` 判空兼容等；当前 12 个文件、66 项用例。
-- Rust 单测位于 `src-tauri/src/*.rs`（`#[cfg(test)]` 模块），用 `scripts/verify.ps1 -Action test`、`scripts/release.ps1` 或 `cargo test` 运行；当前 **252 通过 / 2 失败 / 7 忽略**。2 项失败均为 `licensing` 的 Python 互操作测试，硬编码了 `%LOCALAPPDATA%\Programs\Python\Python312\python.exe` 路径，本机该路径不存在时会报找不到路径（与功能改动无关）；另有个别 `model_download` 回环用例依赖本机 curl，网络抖动时偶发失败，重跑即可。`cargo test` 前如缺少 `build\s1-samples\` 合成夹具，先运行 `tools/generate-fixtures.ps1`（需要本机 FFmpeg/FFprobe）。
+- Rust 单测位于 `src-tauri/src/*.rs`（`#[cfg(test)]` 模块），用 `scripts/verify.ps1 -Action test`、`scripts/release.ps1` 或 `cargo test` 运行；当前 **255 通过 / 0 失败 / 7 忽略**。2 项 `licensing` Python 互操作测试需要真实 Python 3.12 解释器：由环境变量 `SFX_PYTHON312` 指向 `python.exe`，`scripts/verify.ps1` / `scripts/release.ps1` 未设置时会用 `py.exe -3.12` 与标准安装位置自动探测；直接跑 `cargo test` 前请自行设置该变量，否则这 2 项失败（不会跳过）。另有个别 `model_download` 回环用例依赖本机 curl，网络抖动时偶发失败，重跑即可。`cargo test` 前如缺少 `build\s1-samples\` 合成夹具，先运行 `tools/generate-fixtures.ps1`（需要本机 FFmpeg/FFprobe）。
 - `tests/` 下是迁移前的历史验收脚本（`.mjs`、`.py`），未接入 `npm test`；`tools/` 下是辅助工具（合成样本生成、目录库备份、语义评测脚手架、本地授权开发服务）。
 
 ### 版本记录
@@ -227,7 +227,7 @@ sfx-tools/
 - **外部依赖**：批量重采样/保调变速依赖本机 FFmpeg（独立进程，不随 exe 分发；支持 `SOUND_WORKBENCH_FFMPEG` 指定）；CLAP 语义检索/音频-文本推理依赖 Python 3.12、ffmpeg 与本地 ONNX 模型（默认指向开发机 `D:/Ai-Files/Tools/BuildEnv/sfx-tools-ai` 与 `build/models`，发布 exe 不携带，未配置时界面会明确提示不可用）；中文语义相关性评测尚无真实人工标注结果，不宣称检索质量指标。
 - **开发中/只读模块**：`插件与制作连接`（VST3 候选扫描、AAF/OMF 只读骨架）与 `Pro Tools 导入预览` 仍为开发中，写入类命令固定返回 `WRITE_BLOCKED`；`UCS Namer` 与 `Audio Dedup` 需要另行安装，SFX Tools 只负责定位与启动。
 - **账号与授权**：本地开发框架，需手动启动 `tools/license-dev-service.py`，不接真实支付、邮件与短信；基础素材管理、试听、标签与导出不依赖账号。
-- **测试环境**：`cargo test` 里 2 个 `licensing` Python 互操作测试硬编码 `%LOCALAPPDATA%\Programs\Python\Python312\python.exe`，该路径不存在时会失败；7 项依赖真实 FFmpeg/Python/长耗时环境的用例默认 `ignored`；`tests/` 历史脚本需手工执行；`build\s1-samples\` 夹具需由 `tools/generate-fixtures.ps1` 生成（不入库）。
+- **测试环境**：`cargo test` 里 2 个 `licensing` Python 互操作测试需要本机 Python 3.12，由 `SFX_PYTHON312` 指定（脚本未设置时自动探测 `py.exe -3.12` 与标准安装位置），缺失时这 2 项失败而不跳过；7 项依赖真实 FFmpeg/Python/长耗时环境的用例默认 `ignored`；`tests/` 历史脚本需手工执行；`build\s1-samples\` 夹具需由 `tools/generate-fixtures.ps1` 生成（不入库）。
 - **截图数据**：README 截图基于临时生成的合成演示素材库拍摄，示例标签、收藏数量与路径（`D:\Temp\sfx-shots\...`）仅作界面展示。
 
 ## 相关文档

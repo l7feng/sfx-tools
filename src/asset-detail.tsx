@@ -137,7 +137,7 @@ export function AssetDetail({asset,library='sound',groups=[],onChanged,onCollaps
  }
  async function previewRemoval(){
   setBusy(true);setError('');setNotice('');
-  try{const preview=await invoke<RemovalPreview>('catalog_remove_preview',{ids:[asset.id]});setRemoval(preview);}
+  try{const preview=await invoke<RemovalPreview>('catalog_remove_preview',{ids:[asset.id],library});setRemoval(preview);}
   catch(e){setError(String(e));}finally{setBusy(false);}
  }
  async function confirmRemoval(){
@@ -149,7 +149,7 @@ export function AssetDetail({asset,library='sound',groups=[],onChanged,onCollaps
    pruneLayer({ids:[asset.id]});
    setRemoval(null);
    if(onRemoved)onRemoved();
-   else setNotice(`已从库中移除 ${count} 条素材及关联；磁盘文件保留`);
+   else setNotice(`已从${library==='music'?'音乐库':'音效库'}移除 ${count} 条素材记录；磁盘文件保留`);
   }catch(e){setError(String(e));}finally{setBusy(false);}
  }
 
@@ -186,10 +186,10 @@ export function AssetDetail({asset,library='sound',groups=[],onChanged,onCollaps
    <p>{asset.error||'文件当前不可访问；可重新扫描所在目录，文件回来后会自动恢复可用。'}</p>
    <div className="detail-remedy-actions">
     <button disabled={busy||!missingFolder} title={missingFolder?`重新扫描 ${displayPath(missingFolder)}：文件回来了会恢复可用，确认消失的记录会在扫描收尾时清理`:'无法确定所在目录'} onClick={()=>void rescanFolder()}>重新扫描此目录</button>
-    <button disabled={busy} title="只从两库删除这条记录及其收藏/标签/备注/历史关联；磁盘文件保留" onClick={()=>void previewRemoval()}>从库中删除…</button>
+    <button disabled={busy} title="只从当前库删除这条记录；另一库仍引用时记录与共用标注保留；磁盘文件保留" onClick={()=>void previewRemoval()}>从库中删除…</button>
    </div>
    {removal&&<div className="detail-removal" role="alertdialog" aria-label="确认从库中删除">
-    <p>将从两库移除这条素材及收藏 {removal.favorites}、标签、备注 {removal.notes}、播放列表 {removal.playlists}、试听历史 {removal.history} 关联；不可恢复。磁盘文件保留。</p>
+    <p>将从{library==='music'?'音乐库':'音效库'}移除这条素材记录及其在本库的播放列表 {removal.playlists} 条关联；另一库仍引用时，素材、收藏、标签与历史保留。不可恢复。磁盘文件保留。</p>
     <div className="detail-remedy-actions"><button className="danger-button" disabled={busy} onClick={()=>void confirmRemoval()}>{busy?'处理中…':'确认从库中删除'}</button><button disabled={busy} onClick={()=>setRemoval(null)}>取消</button></div>
    </div>}
   </div>}

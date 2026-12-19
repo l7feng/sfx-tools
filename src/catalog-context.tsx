@@ -14,6 +14,7 @@ export function CatalogContext({target,library,overview,onClose,onChanged,notify
  const [edit,setEdit]=useState<Edit|null>(null),[value,setValue]=useState(''),[playlist,setPlaylist]=useState(''),[preview,setPreview]=useState<SourcePreview|null>(null),[removal,setRemoval]=useState<RemovePreview|null>(null),[busy,setBusy]=useState(false),[error,setError]=useState('');
  const dialog=useRef<HTMLDialogElement>(null),lock=useRef(false),revision=useRef(0);
  const ids=(t:ContextTarget)=>(t.assets??[]).map(a=>a.id);
+ const libraryName=library==='music'?'音乐库':'音效库';
  const sourceArgs=(t:ContextTarget)=>t.folder?{folder:t.folder}:{id:t.assets?.[0]?.id};
  async function run(work:()=>Promise<void>){if(lock.current)return;lock.current=true;setBusy(true);setError('');try{await work();}catch(e){setError(String(e));}finally{lock.current=false;setBusy(false);}}
  useEffect(()=>{const element=dialog.current;if(edit&&!element?.open)element?.showModal();else if(!edit&&element?.open)element.close();},[edit]);
@@ -28,12 +29,12 @@ export function CatalogContext({target,library,overview,onClose,onChanged,notify
   notify(issues?`检查 ${displayPath(folder)}：共 ${report.checked} 条，${issues} 条需复核（缺失 ${report.missing} · 不可访问 ${report.unavailable} · 变化 ${report.changed}）`:`检查完成：${displayPath(folder)} 共 ${report.checked} 条，全部可用`);
  });
  const prepare=()=>exec(async()=>{if(!edit)return;const version=revision.current;
-  if(edit.kind==='remove'){const result=await invoke<RemovePreview>('catalog_remove_preview',edit.target.folder?{folder:edit.target.folder}:{ids:ids(edit.target)});if(version===revision.current)setRemoval(result);}
+  if(edit.kind==='remove'){const result=await invoke<RemovePreview>('catalog_remove_preview',edit.target.folder?{folder:edit.target.folder,library}:{ids:ids(edit.target),library});if(version===revision.current)setRemoval(result);}
   else {const result=await invoke<SourcePreview>('source_preview',{action:edit.kind==='delete'?'trash':edit.kind,...sourceArgs(edit.target),value:value.trim()||null,library});if(version===revision.current)setPreview(result);}
  });
  const finish=(clearSelection=false)=>{setEdit(null);onChanged(clearSelection);};
  const confirm=()=>exec(async()=>{
-  if(removal){await invoke('player_control',{action:'stop',value:null});const count=await invoke<number>('catalog_remove_commit',{token:removal.token});pruneLayer(edit?.target.folder?{folder:edit.target.folder}:{ids:edit?ids(edit.target):[]});notify(`已从两库移除 ${count} 条素材及关联；磁盘文件保留`);finish(true);return;}
+  if(removal){await invoke('player_control',{action:'stop',value:null});const count=await invoke<number>('catalog_remove_commit',{token:removal.token});pruneLayer(edit?.target.folder?{folder:edit.target.folder}:{ids:edit?ids(edit.target):[]});notify(`已从${libraryName}移除 ${count} 条素材记录；磁盘文件保留`);finish(true);return;}
   if(preview){await invoke('player_control',{action:'stop',value:null});const result=await invoke<{message:string;path:string|null}>('source_commit',{token:preview.token});let message=result.message;if(preview.action==='trash'){if(edit?.target.folder)pruneLayer({folder:preview.path});else pruneLayer({ids:edit?ids(edit.target):[]});}else {const layerIds=getLayerAssetIds();if(layerIds.length)try{for(let offset=0;offset<layerIds.length;offset+=100)refreshLayerAssets(await invoke<CatalogAsset[]>('catalog_get_items',{ids:layerIds.slice(offset,offset+100)}));}catch{message+='；叠层路径刷新失败，请重新打开工具页核对。';}}notify(message);finish(true);}
  });
  const items:MenuItem[]=[];
@@ -47,7 +48,7 @@ export function CatalogContext({target,library,overview,onClose,onChanged,notify
   {label:'移动文件夹…',run:()=>begin('move',t)},
   {label:'在资源管理器中显示',icon:'▱',separator:true,run:()=>exec(async()=>{await invoke('source_reveal',{folder:path});})},
   {label:'复制文件路径',icon:'⧉',run:()=>exec(async()=>{await invoke('source_copy',{folder:path});notify('已复制文件夹路径');})},
-  {label:'从库中移除此文件夹',icon:'⌫',danger:true,separator:true,detail:'清除所选素材的收藏、标签、备注和播放列表关联，已清除关联无法恢复。磁盘文件保留。',run:()=>begin('remove',t)},
+  {label:'从库中移除此文件夹',icon:'⌫',danger:true,separator:true,detail:'只清除这些素材在本库的归属与本库播放列表关联；另一库仍引用时共用标注保留。磁盘文件保留。',run:()=>begin('remove',t)},
   {label:'删除整个磁盘文件夹',icon:'⌫',danger:true,detail:'包含未入库文件。移入系统回收站；不支持时停止，不自动永久删除。',run:()=>begin('trash',t)}
  );}
  else if(target?.assets?.length){const t=target,a=t.assets![0],many=t.assets!.length>1;items.push(
@@ -81,10 +82,10 @@ export function CatalogContext({target,library,overview,onClose,onChanged,notify
  {edit.kind==='move'&&<button disabled={busy} onClick={()=>exec(async()=>{const path=await invoke<string|null>('catalog_pick_folder',{initial:value||source||null});if(path){setValue(displayPath(path));setPreview(null);}})}>选择目标文件夹…</button>}
  {edit.kind==='relocate'&&<><p>关联新的路径前会核验已保存的内容指纹，不会按文件名认领其他音频。</p><button disabled={busy} onClick={()=>exec(async()=>{await invoke('catalog_prepare_fingerprint',{id:t?.assets?.[0]?.id});notify('已登记原文件指纹');})}>原文件还在：登记指纹</button></>}
  </>}
- {edit?.kind==='remove'&&!removal&&<p className="danger-copy">出库将移除两库中的同一素材及收藏、标签、备注、播放列表和试听历史关联。已清除关联无法恢复；磁盘文件保留。</p>}
+ {edit?.kind==='remove'&&!removal&&<p className="danger-copy">出库只移除{libraryName}中这些素材的归属与本库播放列表关联；另一库仍引用时，素材、收藏、标签、备注与试听历史保留。磁盘文件保留。</p>}
  {edit?.kind==='trash'&&!preview&&<p className="danger-copy">将删除整个磁盘文件夹，包含未入库文件。先核对完整清单；只使用系统回收站，回收站不可用时停止。</p>}
  {edit?.kind==='delete'&&!preview&&<p className="danger-copy">只删除这一个音频文件本身：先核对路径和大小，再把文件移入系统回收站，并清除两库中的收藏、标签、备注、历史和播放列表关联。回收站不可用时停止，不会永久删除。</p>}
- {removal&&<div className="operation-preview"><strong>确认从两库出库 {removal.assets} 条 · 引用文件 {formatBytes(removal.bytes)} · 目录登记 {removal.directories}</strong><p>收藏 {removal.favorites}，有标签素材 {removal.tags}，备注 {removal.notes}，播放列表关联 {removal.playlists}，历史关联 {removal.history}。</p><p>上述软件关联将清除且不可恢复。磁盘文件保留，重新添加会作为重新入库。</p><details><summary>所选素材路径（最多显示前100条，影响统计覆盖全部）</summary>{removal.paths.map(path=><p key={path}>{displayPath(path)}</p>)}</details></div>}
+ {removal&&<div className="operation-preview"><strong>确认从{libraryName}出库 {removal.assets} 条 · 引用文件 {formatBytes(removal.bytes)} · 目录登记 {removal.directories}</strong><p>本库播放列表关联 {removal.playlists}；随记录一并删除的收藏 {removal.favorites}、有标签素材 {removal.tags}、历史 {removal.history}。另一库仍引用的素材与共用标注保留。</p><p>上述软件关联将清除且不可恢复。磁盘文件保留，重新添加会作为重新入库。</p><details><summary>所选素材路径（最多显示前100条，影响统计覆盖全部）</summary>{removal.paths.map(path=><p key={path}>{displayPath(path)}</p>)}</details></div>}
  {preview&&<div className="operation-preview"><strong>{displayPath(preview.path)}</strong>{preview.destination&&<p>→ {displayPath(preview.destination)}</p>}<p>{preview.files} 个文件 · {formatBytes(preview.bytes)} · 已登记 {preview.catalog_items} 条 · 未入库 {preview.unindexed_files} 个</p><p>{preview.warning}</p></div>}
  {error&&<p className="asset-error" role="alert">{error}</p>}
  <div className="dialog-actions"><button disabled={busy} onClick={close}>取消</button>{(preview||removal)&&<button disabled={busy} onClick={prepare}>重新检查</button>}{edit&&['tags','playlist','relocate'].includes(edit.kind)?<button className="primary" disabled={busy||(!value.trim()&&edit.kind!=='tags'&&!playlist)} onClick={()=>exec(async()=>{

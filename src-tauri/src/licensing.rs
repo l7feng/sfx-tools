@@ -88,6 +88,15 @@ impl LicenseState{
  #[test]fn licensing_endpoint_and_key_boundary(){for value in ["https://example.com","http://localhost:48761","http://127.0.0.1:80","http://127.0.0.1:48761/path","http://127.0.0.1:48761@evil"]{assert!(endpoint(value).is_err(),"{value}");}assert_eq!(endpoint("http://127.0.0.1:48761/").unwrap(),48761);assert!(validate_public(&[0;283]).is_err());assert!(decode_hex("xyz",20).is_err());assert!(decode_hex("00",0).is_err());}
  #[test]fn licensing_state_never_blocks_basic_features(){let root=std::env::temp_dir().join(format!("sound-workbench-license-rust-{}",uuid::Uuid::new_v4()));let state=LicenseState::new(root.clone());let first=state.status().unwrap();let second=state.status().unwrap();assert_eq!(first["device_id"],second["device_id"]);assert_eq!(first["basic_features_allowed"],true);assert_eq!(first["production_configured"],false);assert_eq!(first["configured"],false);assert!(state.import("not-a-token").is_err());assert!(state.request("payment",json!({})).is_err());fs::remove_dir_all(root).unwrap();}
 
+ /// 授权互操作测试用解释器：`SFX_PYTHON312` 优先，否则探测标准安装位置；找不到直接失败，不跳过。
+ #[cfg(windows)]
+ fn python312()->PathBuf{
+  if let Some(value)=std::env::var_os("SFX_PYTHON312"){if !value.is_empty(){return PathBuf::from(value);}}
+  let mut candidates=Vec::new();
+  if let Some(base)=std::env::var_os("LOCALAPPDATA"){candidates.push(PathBuf::from(base).join("Programs/Python/Python312/python.exe"));}
+  if let Some(base)=std::env::var_os("ProgramFiles"){candidates.push(PathBuf::from(base).join("Python312/python.exe"));}
+  candidates.into_iter().find(|path|path.is_file()).unwrap_or_else(||panic!("未找到 Python 3.12 解释器；请把环境变量 SFX_PYTHON312 指向 python.exe（scripts/verify.ps1 与 scripts/release.ps1 会自动探测）。"))
+ }
  #[cfg(windows)]
  #[test]fn licensing_python_cng_interop_tamper_device_and_expiry(){
   use std::{process::{Command,Stdio},thread,time::Instant};
@@ -96,7 +105,7 @@ impl LicenseState{
   let state=LicenseState::new(root.clone());let device=state.device().unwrap();let current=now();
   let payload=json!({"issuer":ISSUER,"version":1,"license_id":uuid::Uuid::new_v4().to_string(),"subject":"local-test-subject","order_id":"local-test-order","device_id":device,"issued_at":current,"expires_at":null,"features":["buyout-local"]});
   let service=Path::new(env!("CARGO_MANIFEST_DIR")).join("../tools/license-dev-service.py");
-  let python=PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap()).join("Programs/Python/Python312/python.exe");
+  let python=python312();
   let script=r#"import importlib.util,json,sys
 spec=importlib.util.spec_from_file_location('issuer',sys.argv[1]);m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
 r=m.Rsa();p=json.loads(sys.argv[2]);out={}
@@ -124,7 +133,7 @@ other=m.Rsa();out['untrusted_public']=other.export().hex();out['public']=r.expor
   use std::os::windows::process::CommandExt;
   let root=std::env::temp_dir().join(format!("sound-workbench-license-http-{}",uuid::Uuid::new_v4()));fs::create_dir(&root).unwrap();
   let listener=std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST,0)).unwrap();let port=listener.local_addr().unwrap().port();drop(listener);
-  let python=PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap()).join("Programs/Python/Python312/python.exe");let service=Path::new(env!("CARGO_MANIFEST_DIR")).join("../tools/license-dev-service.py");
+  let python=python312();let service=Path::new(env!("CARGO_MANIFEST_DIR")).join("../tools/license-dev-service.py");
   let child=Command::new(python).args(["-B","-X","utf8"]).arg(service).arg("--data-dir").arg(root.join("issuer")).arg("--port").arg(port.to_string()).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).creation_flags(0x08000000).spawn().unwrap();
   struct Service(std::process::Child);impl Drop for Service{fn drop(&mut self){let _=self.0.kill();let _=self.0.wait();}}
   let mut process=Service(child);let deadline=Instant::now();loop{if TcpStream::connect_timeout(&SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST),port),Duration::from_millis(100)).is_ok(){break;}assert!(process.0.try_wait().unwrap().is_none(),"development service quit early");assert!(deadline.elapsed()<Duration::from_secs(10),"development service startup timed out");thread::sleep(Duration::from_millis(20));}

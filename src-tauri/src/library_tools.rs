@@ -128,7 +128,7 @@ pub(crate) fn record_history(db:&Path,id:&str)->Result<(),String>{
 #[derive(Clone)]
 enum RemovalSelector{Ids(Vec<String>),Folder(String)}
 #[derive(Clone)]
-struct PendingRemoval{db:PathBuf,selector:RemovalSelector,digest:String,created:Instant}
+struct PendingRemoval{db:PathBuf,selector:RemovalSelector,library:String,digest:String,created:Instant}
 static REMOVALS:OnceLock<Mutex<HashMap<String,PendingRemoval>>>=OnceLock::new();
 fn pending()->&'static Mutex<HashMap<String,PendingRemoval>>{REMOVALS.get_or_init(||Mutex::new(HashMap::new()))}
 #[derive(Serialize)]
@@ -139,53 +139,68 @@ pub struct RemovalPreview{
 fn selector(ids:Option<Vec<String>>,folder:Option<String>)->Result<RemovalSelector,String>{
     match(ids,folder){(Some(ids),None)=>Ok(RemovalSelector::Ids(clean_ids(ids)?)),(None,Some(path))=>{folder_prefix(Some(&path))?;if path.is_empty(){return Err("目录不能为空。".into());}Ok(RemovalSelector::Folder(path))},_=>Err("必须且只能选择素材ID或一个目录。".into())}
 }
-fn selected_ids(conn:&Connection,selector:&RemovalSelector)->Result<Vec<String>,String>{
+/// 出库范围始终带库维度：素材记录（assets）由音效库和音乐库共用，但归属关系在 asset_libraries，
+/// 出库只能删当前库的那一行归属，不能按素材 ID 直接删共用记录。
+fn selected_ids(conn:&Connection,selector:&RemovalSelector,library:&str)->Result<Vec<String>,String>{
+    let library=validate_library(library)?;
     match selector{
-        RemovalSelector::Ids(ids)=>{for id in ids{let valid:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM assets WHERE id=?1)",[id],|r|r.get(0)).map_err(err)?;if !valid{return Err("所选素材已变化或已出库，请刷新后重试。".into());}}Ok(ids.clone())},
-        RemovalSelector::Folder(path)=>{let prefix=folder_prefix(Some(path))?.ok_or("目录不能为空。")?;let mut stmt=conn.prepare("SELECT id FROM assets WHERE substr(path,1,length(?1))=?1 ORDER BY id").map_err(err)?;let rows=stmt.query_map([prefix],|r|r.get(0)).map_err(err)?.collect::<Result<Vec<_>,_>>().map_err(err)?;Ok(rows)}
+        RemovalSelector::Ids(ids)=>{for id in ids{let valid:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM asset_libraries WHERE asset_id=?1 AND library=?2)",params![id,library],|r|r.get(0)).map_err(err)?;if !valid{return Err("所选素材不属于当前库或已出库，请刷新后重试。".into());}}Ok(ids.clone())},
+        RemovalSelector::Folder(path)=>{let prefix=folder_prefix(Some(path))?.ok_or("目录不能为空。")?;let mut stmt=conn.prepare("SELECT a.id FROM assets a JOIN asset_libraries l ON l.asset_id=a.id WHERE l.library=?1 AND substr(a.path,1,length(?2))=?2 ORDER BY a.id").map_err(err)?;let rows=stmt.query_map(params![library,prefix],|r|r.get(0)).map_err(err)?.collect::<Result<Vec<_>,_>>().map_err(err)?;Ok(rows)}
     }
 }
-fn removal_snapshot(conn:&Connection,selector:&RemovalSelector)->Result<(RemovalPreview,Vec<String>,String),String>{
-    let ids=selected_ids(conn,selector)?;let mut digest=Sha256::new();let mut result=RemovalPreview{token:String::new(),assets:ids.len() as u64,directories:0,bytes:0,favorites:0,tags:0,notes:0,playlists:0,history:0,paths:Vec::new()};
+fn removal_snapshot(conn:&Connection,selector:&RemovalSelector,library:&str)->Result<(RemovalPreview,Vec<String>,String),String>{
+    let library=validate_library(library)?;
+    let ids=selected_ids(conn,selector,library)?;let mut digest=Sha256::new();let mut result=RemovalPreview{token:String::new(),assets:ids.len() as u64,directories:0,bytes:0,favorites:0,tags:0,notes:0,playlists:0,history:0,paths:Vec::new()};
     for id in &ids{
         let (path,size,modified,name,status,favorite,tags):(String,u64,String,String,String,bool,String)=conn.query_row("SELECT a.path,a.size,a.modified,a.name,a.status,COALESCE(m.favorite,0),COALESCE(m.tags,'[]') FROM assets a LEFT JOIN user_metadata m ON m.asset_id=a.id WHERE a.id=?1",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?))).map_err(err)?;
         let parsed:Vec<String>=serde_json::from_str(&tags).map_err(err)?;
-        let associations={let mut stmt=conn.prepare("SELECT playlist_id FROM playlist_items WHERE asset_id=?1 ORDER BY playlist_id").map_err(err)?;let rows=stmt.query_map([id],|r|r.get::<_,String>(0)).map_err(err)?.collect::<Result<Vec<_>,_>>().map_err(err)?;rows};
+        // 只统计当前库的播放列表关联；其他库的播放列表不随本次出库清除。
+        let associations={let mut stmt=conn.prepare("SELECT pi.playlist_id FROM playlist_items pi JOIN playlists p ON p.id=pi.playlist_id WHERE pi.asset_id=?1 AND p.library=?2 ORDER BY pi.playlist_id").map_err(err)?;let rows=stmt.query_map(params![id,library],|r|r.get::<_,String>(0)).map_err(err)?.collect::<Result<Vec<_>,_>>().map_err(err)?;rows};
         let played:Option<String>=conn.query_row("SELECT played_at FROM play_history WHERE asset_id=?1",[id],|r|r.get(0)).optional().map_err(err)?;
         let libraries={let mut stmt=conn.prepare("SELECT library FROM asset_libraries WHERE asset_id=?1 ORDER BY library").map_err(err)?;let rows=stmt.query_map([id],|r|r.get::<_,String>(0)).map_err(err)?.collect::<Result<Vec<_>,_>>().map_err(err)?;rows};
-        digest.update(serde_json::to_vec(&(id,&path,size,modified,name,status,favorite,&tags,&associations,&played,libraries)).map_err(err)?);
-        result.bytes=result.bytes.saturating_add(size);result.favorites+=favorite as u64;result.tags+=(!parsed.is_empty()) as u64;result.playlists+=associations.len() as u64;result.history+=played.is_some() as u64;
+        // 收藏、标签与试听历史是素材级共用数据：只有这条素材不再属于任何库时才会被真正删除。
+        let last_library=libraries.len()<=1;
+        digest.update(serde_json::to_vec(&(library,id,&path,size,modified,name,status,favorite,&tags,&associations,&played,libraries)).map_err(err)?);
+        result.bytes=result.bytes.saturating_add(size);result.playlists+=associations.len() as u64;
+        if last_library{result.favorites+=favorite as u64;result.tags+=(!parsed.is_empty()) as u64;result.history+=played.is_some() as u64;}
         // 展示量有界，实际数量和指纹覆盖全部选中记录。
         if result.paths.len()<100{result.paths.push(path);}
     }
     if let RemovalSelector::Folder(folder)=selector{
         let prefix=folder_prefix(Some(folder))?.ok_or("目录不能为空。")?;
-        let mut stmt=conn.prepare("SELECT path,library FROM catalog_directories WHERE path=?1 OR substr(path,1,length(?2))=?2 ORDER BY path,library").map_err(err)?;
+        let mut stmt=conn.prepare("SELECT path,library FROM catalog_directories WHERE library=?1 AND (path=?2 OR substr(path,1,length(?3))=?3) ORDER BY path,library").map_err(err)?;
         let mut paths=BTreeSet::new();
-        for row in stmt.query_map(params![folder,prefix],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).map_err(err)?{let row=row.map_err(err)?;digest.update(serde_json::to_vec(&row).map_err(err)?);paths.insert(row.0);}
+        for row in stmt.query_map(params![library,folder,prefix],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).map_err(err)?{let row=row.map_err(err)?;digest.update(serde_json::to_vec(&row).map_err(err)?);paths.insert(row.0);}
         result.directories=paths.len() as u64;
     }
     Ok((result,ids,format!("{:x}",digest.finalize())))
 }
-fn remove_preview(db:&Path,selector:RemovalSelector)->Result<RemovalPreview,String>{
-    let mut conn=connection(db)?;let tx=conn.transaction().map_err(err)?;let (mut preview,_,digest)=removal_snapshot(&tx,&selector)?;tx.commit().map_err(err)?;
+fn remove_preview(db:&Path,selector:RemovalSelector,library:&str)->Result<RemovalPreview,String>{
+    let library=validate_library(library)?.to_owned();
+    let mut conn=connection(db)?;let tx=conn.transaction().map_err(err)?;let (mut preview,_,digest)=removal_snapshot(&tx,&selector,&library)?;tx.commit().map_err(err)?;
     if preview.assets==0&&preview.directories==0{return Err("此范围没有已入库素材或登记目录。".into());}
     let token=Uuid::new_v4().to_string();let mut pending=pending().lock().map_err(|_|"出库预览锁不可用")?;
     pending.retain(|_,value|value.created.elapsed()<Duration::from_secs(300));
     if pending.len()>=32{return Err("待确认的出库预览过多，请稍后重试。".into());}
-    pending.insert(token.clone(),PendingRemoval{db:db.to_owned(),selector,digest,created:Instant::now()});preview.token=token;Ok(preview)
+    pending.insert(token.clone(),PendingRemoval{db:db.to_owned(),selector,library,digest,created:Instant::now()});preview.token=token;Ok(preview)
 }
 fn remove_commit(db:&Path,token:&str)->Result<u64,String>{
     let preview=pending().lock().map_err(|_|"出库预览锁不可用")?.get(token).cloned().ok_or("出库预览已失效，请重新预览。")?;
     if preview.db!=db||preview.created.elapsed()>=Duration::from_secs(300){return Err("出库预览已失效，请重新预览。".into());}
     let mut conn=connection(db)?;let tx=conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(err)?;
-    let (summary,ids,digest)=removal_snapshot(&tx,&preview.selector)?;
+    let (summary,ids,digest)=removal_snapshot(&tx,&preview.selector,&preview.library)?;
     if digest!=preview.digest{return Err("选中素材或关联在预览后发生变化，未出库；请重新预览确认。".into());}
-    for id in &ids{tx.execute("DELETE FROM assets WHERE id=?1",[id]).map_err(err)?;}
+    for id in &ids{
+        // 先断当前库的播放列表关联与归属；另一库仍引用时，素材记录、标注与历史都必须原样保留。
+        tx.execute("DELETE FROM playlist_items WHERE asset_id=?1 AND playlist_id IN (SELECT id FROM playlists WHERE library=?2)",params![id,preview.library]).map_err(err)?;
+        tx.execute("DELETE FROM asset_libraries WHERE asset_id=?1 AND library=?2",params![id,preview.library]).map_err(err)?;
+        let shared:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM asset_libraries WHERE asset_id=?1)",[id],|r|r.get(0)).map_err(err)?;
+        if !shared{tx.execute("DELETE FROM assets WHERE id=?1",[id]).map_err(err)?;}
+    }
     if let RemovalSelector::Folder(folder)=&preview.selector{
         let prefix=folder_prefix(Some(folder))?.ok_or("目录不能为空。")?;
-        tx.execute("DELETE FROM pinned_paths WHERE path=?1 OR substr(path,1,length(?2))=?2",params![folder,prefix]).map_err(err)?;
-        tx.execute("DELETE FROM catalog_directories WHERE path=?1 OR substr(path,1,length(?2))=?2",params![folder,prefix]).map_err(err)?;
+        tx.execute("DELETE FROM pinned_paths WHERE library=?1 AND (path=?2 OR substr(path,1,length(?3))=?3)",params![preview.library,folder,prefix]).map_err(err)?;
+        tx.execute("DELETE FROM catalog_directories WHERE library=?1 AND (path=?2 OR substr(path,1,length(?3))=?3)",params![preview.library,folder,prefix]).map_err(err)?;
     }
     tx.execute("INSERT INTO meta(key,value) VALUES('metadata_revision',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[now()]).map_err(err)?;
     tx.commit().map_err(err)?;pending().lock().map_err(|_|"出库预览锁不可用")?.remove(token);Ok(summary.assets)
@@ -202,7 +217,7 @@ pub async fn library_playlist_create(library:String,name:String,state:tauri::Sta
 #[tauri::command]
 pub async fn library_playlist_add(playlist_id:String,ids:Vec<String>,state:tauri::State<'_,CatalogState>)->Result<u64,String>{let db=state.database_path();tauri::async_runtime::spawn_blocking(move||playlist_add(&db,&playlist_id,ids)).await.map_err(err)?}
 #[tauri::command]
-pub async fn catalog_remove_preview(ids:Option<Vec<String>>,folder:Option<String>,state:tauri::State<'_,CatalogState>)->Result<RemovalPreview,String>{let selector=selector(ids,folder)?;let state=state.inner().clone();tauri::async_runtime::spawn_blocking(move||state.with_idle(|db|remove_preview(db,selector))).await.map_err(err)?}
+pub async fn catalog_remove_preview(ids:Option<Vec<String>>,folder:Option<String>,library:String,state:tauri::State<'_,CatalogState>)->Result<RemovalPreview,String>{let selector=selector(ids,folder)?;let state=state.inner().clone();tauri::async_runtime::spawn_blocking(move||state.with_idle(|db|remove_preview(db,selector,&library))).await.map_err(err)?}
 #[tauri::command]
 pub async fn catalog_remove_commit(token:String,state:tauri::State<'_,CatalogState>)->Result<u64,String>{let state=state.inner().clone();tauri::async_runtime::spawn_blocking(move||state.with_idle(|db|remove_commit(db,&token))).await.map_err(err)?}
 
@@ -271,16 +286,52 @@ mod tests{
         let sound=overview(&f.db,"sound").unwrap();assert_eq!((sound.favorite_count,sound.favorite_groups.len()),(1,0));assert_eq!(sound.favorite_ungrouped,1);
     }
     #[test]
-    fn collections_removal_cascades_both_libraries_and_associations_preserves_disk_and_sibling(){
-        let f=Fixture::new();f.asset("one","a","sound");f.asset("two","ab","sound");assign_library(&f.db,vec!["one".into()],"music").unwrap();set_favorite(&f.db,"one",true).unwrap();set_tags(&f.db,"one",vec!["雨".into()]).unwrap();record_history(&f.db,"one").unwrap();let playlist=playlist_create(&f.db,"sound","列表").unwrap();playlist_add(&f.db,&playlist,vec!["one".into()]).unwrap();let folder=path_string(&f.root.join("a")).unwrap();pin(&f.db,"sound",&folder,true).unwrap();
-        let preview=remove_preview(&f.db,RemovalSelector::Folder(folder)).unwrap();assert_eq!((preview.assets,preview.favorites,preview.tags,preview.playlists,preview.history),(1,1,1,1,1));assert_eq!(remove_commit(&f.db,&preview.token).unwrap(),1);assert!(remove_commit(&f.db,&preview.token).is_err());
-        assert_eq!(search_page(&f.db,0,10,SearchFilter::default()).unwrap().items[0].id,"two");assert_eq!(search_page(&f.db,0,10,SearchFilter{library:Some("music"),..Default::default()}).unwrap().total,0);
-        let conn=connection(&f.db).unwrap();for table in ["user_metadata","playlist_items","play_history"]{assert_eq!(conn.query_row::<u64,_,_>(&format!("SELECT COUNT(*) FROM {table}"),[],|r|r.get(0)).unwrap(),0);}assert_eq!(overview(&f.db,"sound").unwrap().playlists[0].count,0);assert!(overview(&f.db,"sound").unwrap().pins.is_empty());assert_eq!(fs::read(f.root.join("a/one.wav")).unwrap(),b"source remains");
+    fn collections_removal_is_library_scoped_and_preserves_disk_and_sibling(){
+        let f=Fixture::new();f.asset("one","a","sound");f.asset("two","ab","sound");assign_library(&f.db,vec!["one".into()],"music").unwrap();set_favorite(&f.db,"one",true).unwrap();set_tags(&f.db,"one",vec!["雨".into()]).unwrap();record_history(&f.db,"one").unwrap();let playlist=playlist_create(&f.db,"sound","列表").unwrap();playlist_add(&f.db,&playlist,vec!["one".into()]).unwrap();let folder=path_string(&f.root.join("a")).unwrap();pin(&f.db,"sound",&folder,true).unwrap();pin(&f.db,"music",&folder,true).unwrap();
+        {let conn=connection(&f.db).unwrap();conn.execute("INSERT INTO catalog_directories(path,library) VALUES(?1,'music')",[&folder]).unwrap();}
+        let preview=remove_preview(&f.db,RemovalSelector::Folder(folder.clone()),"sound").unwrap();
+        // 素材仍在音乐库：收藏/标签/试听历史与音乐库目录登记都不动，只清音效库的播放列表关联。
+        assert_eq!((preview.assets,preview.favorites,preview.tags,preview.playlists,preview.history,preview.directories),(1,0,0,1,0,0));
+        assert_eq!(remove_commit(&f.db,&preview.token).unwrap(),1);assert!(remove_commit(&f.db,&preview.token).is_err());
+        assert_eq!(search_page(&f.db,0,10,SearchFilter{library:Some("sound"),..Default::default()}).unwrap().items[0].id,"two");
+        assert_eq!(search_page(&f.db,0,10,SearchFilter{library:Some("music"),..Default::default()}).unwrap().items[0].id,"one");
+        let conn=connection(&f.db).unwrap();
+        assert_eq!(conn.query_row::<u64,_,_>("SELECT COUNT(*) FROM playlist_items",[],|r|r.get(0)).unwrap(),0);
+        assert_eq!(conn.query_row::<u64,_,_>("SELECT COUNT(*) FROM user_metadata WHERE favorite=1",[],|r|r.get(0)).unwrap(),1);
+        assert_eq!(conn.query_row::<u64,_,_>("SELECT COUNT(*) FROM play_history",[],|r|r.get(0)).unwrap(),1);
+        assert_eq!(conn.query_row::<u64,_,_>("SELECT COUNT(*) FROM catalog_directories WHERE library='music'",[],|r|r.get(0)).unwrap(),1);
+        assert_eq!(overview(&f.db,"sound").unwrap().playlists[0].count,0);assert!(overview(&f.db,"sound").unwrap().pins.is_empty());assert_eq!(overview(&f.db,"music").unwrap().pins.len(),1);
+        assert_eq!(fs::read(f.root.join("a/one.wav")).unwrap(),b"source remains");
+    }
+    #[test]
+    fn collections_removal_of_shared_record_only_removes_the_current_library(){
+        let f=Fixture::new();f.asset("shared","a","sound");assign_library(&f.db,vec!["shared".into()],"music").unwrap();
+        set_favorite(&f.db,"shared",true).unwrap();set_tags(&f.db,"shared",vec!["共用".into()]).unwrap();record_history(&f.db,"shared").unwrap();
+        let sound_playlist=playlist_create(&f.db,"sound","音效列表").unwrap();playlist_add(&f.db,&sound_playlist,vec!["shared".into()]).unwrap();
+        let music_playlist=playlist_create(&f.db,"music","音乐列表").unwrap();playlist_add(&f.db,&music_playlist,vec!["shared".into()]).unwrap();
+        let preview=remove_preview(&f.db,RemovalSelector::Ids(vec!["shared".into()]),"sound").unwrap();
+        assert_eq!((preview.assets,preview.favorites,preview.tags,preview.playlists,preview.history),(1,0,0,1,0));
+        assert_eq!(remove_commit(&f.db,&preview.token).unwrap(),1);
+        assert_eq!(search_page(&f.db,0,10,SearchFilter{library:Some("sound"),..Default::default()}).unwrap().total,0);
+        let music=search_page(&f.db,0,10,SearchFilter{library:Some("music"),..Default::default()}).unwrap();
+        assert_eq!(music.total,1);assert_eq!(music.items[0].id,"shared");assert!(music.items[0].favorite);assert_eq!(music.items[0].tags,vec!["共用".to_string()]);
+        let conn=connection(&f.db).unwrap();
+        assert_eq!(conn.query_row::<u64,_,_>("SELECT COUNT(*) FROM playlist_items WHERE playlist_id=?1",[&music_playlist],|r|r.get(0)).unwrap(),1);
+        assert_eq!(conn.query_row::<u64,_,_>("SELECT COUNT(*) FROM playlist_items WHERE playlist_id=?1",[&sound_playlist],|r|r.get(0)).unwrap(),0);
+        assert_eq!(conn.query_row::<u64,_,_>("SELECT COUNT(*) FROM play_history WHERE asset_id='shared'",[],|r|r.get(0)).unwrap(),1);
+        drop(conn);
+        // 再从音乐库出库：此时素材已无其他库引用，才删除记录本体与共用标注。
+        let preview=remove_preview(&f.db,RemovalSelector::Ids(vec!["shared".into()]),"music").unwrap();
+        assert_eq!((preview.assets,preview.favorites,preview.tags,preview.playlists,preview.history),(1,1,1,1,1));
+        assert_eq!(remove_commit(&f.db,&preview.token).unwrap(),1);
+        let conn=connection(&f.db).unwrap();
+        for table in ["assets","asset_libraries","user_metadata","playlist_items","play_history"]{assert_eq!(conn.query_row::<u64,_,_>(&format!("SELECT COUNT(*) FROM {table}"),[],|r|r.get(0)).unwrap(),0);}
+        assert_eq!(fs::read(f.root.join("a/shared.wav")).unwrap(),b"source remains");
     }
     #[test]
     fn collections_removal_rejects_changed_scope_or_annotations_without_partial_deletion(){
-        let f=Fixture::new();f.asset("one","a","sound");let folder=path_string(&f.root.join("a")).unwrap();let preview=remove_preview(&f.db,RemovalSelector::Folder(folder)).unwrap();f.asset("two","a","sound");assert!(remove_commit(&f.db,&preview.token).is_err());assert_eq!(search_page(&f.db,0,10,SearchFilter::default()).unwrap().total,2);
-        let preview=remove_preview(&f.db,RemovalSelector::Ids(vec!["one".into()])).unwrap();set_tags(&f.db,"one",vec!["刚修改".into()]).unwrap();assert!(remove_commit(&f.db,&preview.token).is_err());assert_eq!(search_page(&f.db,0,10,SearchFilter::default()).unwrap().total,2);
+        let f=Fixture::new();f.asset("one","a","sound");let folder=path_string(&f.root.join("a")).unwrap();assert!(remove_preview(&f.db,RemovalSelector::Ids(vec!["one".into()]),"music").is_err());let preview=remove_preview(&f.db,RemovalSelector::Folder(folder),"sound").unwrap();f.asset("two","a","sound");assert!(remove_commit(&f.db,&preview.token).is_err());assert_eq!(search_page(&f.db,0,10,SearchFilter::default()).unwrap().total,2);
+        let preview=remove_preview(&f.db,RemovalSelector::Ids(vec!["one".into()]),"sound").unwrap();set_tags(&f.db,"one",vec!["刚修改".into()]).unwrap();assert!(remove_commit(&f.db,&preview.token).is_err());assert_eq!(search_page(&f.db,0,10,SearchFilter::default()).unwrap().total,2);
         assert!(selector(None,None).is_err());assert!(selector(Some(vec![]),None).is_err());assert!(selector(Some(vec!["one".into()]),Some(path_string(&f.root).unwrap())).is_err());
     }
     #[test]
@@ -288,6 +339,6 @@ mod tests{
         let f=Fixture::new();f.asset("one","ab","sound");let folder=path_string(&f.root.join("a")).unwrap();
         let conn=connection(&f.db).unwrap();conn.execute("INSERT INTO catalog_directories(path,library) VALUES(?1,'music')",[&folder]).unwrap();
         let music=folder_nodes_in_library(&f.db,Some("music")).unwrap();assert!(music.iter().any(|node|node.path==folder&&node.count==0));assert!(music.iter().all(|node|node.count==0));assert!(!folder_nodes_in_library(&f.db,Some("sound")).unwrap().iter().any(|node|node.path==folder));
-        initialize(&conn).unwrap();pin(&f.db,"music",&folder,true).unwrap();let preview=remove_preview(&f.db,RemovalSelector::Folder(folder.clone())).unwrap();assert_eq!((preview.assets,preview.directories),(0,1));assert_eq!(remove_commit(&f.db,&preview.token).unwrap(),0);assert!(!folder_nodes_in_library(&f.db,Some("music")).unwrap().iter().any(|node|node.path==folder));assert!(f.root.join("a").is_dir());assert_eq!(search_page(&f.db,0,10,SearchFilter::default()).unwrap().total,1);
+        initialize(&conn).unwrap();pin(&f.db,"music",&folder,true).unwrap();let preview=remove_preview(&f.db,RemovalSelector::Folder(folder.clone()),"music").unwrap();assert_eq!((preview.assets,preview.directories),(0,1));assert_eq!(remove_commit(&f.db,&preview.token).unwrap(),0);assert!(!folder_nodes_in_library(&f.db,Some("music")).unwrap().iter().any(|node|node.path==folder));assert!(f.root.join("a").is_dir());assert_eq!(search_page(&f.db,0,10,SearchFilter::default()).unwrap().total,1);
     }
 }

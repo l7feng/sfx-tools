@@ -2,7 +2,7 @@
 
 本文件给后续接手的人/Agent 使用，只写现状与硬约束；面向使用者的口径见 [`README.md`](README.md)。
 
-项目是 Windows 本地音效与音乐素材工作台：Tauri 2 + React 19 + TypeScript + Vite + Rust（SQLite/rusqlite），单文件 release（`src-tauri/tauri.conf.json` 中 `bundle.active=false`，不出安装包）。当前版本 `0.2.3`。
+项目是 Windows 本地音效与音乐素材工作台：Tauri 2 + React 19 + TypeScript + Vite + Rust（SQLite/rusqlite），单文件 release（`src-tauri/tauri.conf.json` 中 `bundle.active=false`，不出安装包）。当前版本 `0.2.4`。
 
 ## 目录职责
 
@@ -40,6 +40,7 @@
 - 环境要求：Node.js 22+（`npm test` 依赖 `--experimental-strip-types`）、Rust `1.99.1-x86_64-pc-windows-msvc`（见 `rust-toolchain.toml`）、MSVC C++ 生成工具与 Windows SDK、WebView2 Runtime。
 - 工具链路径不硬编码到业务代码：`scripts/verify.ps1` 与 `scripts/release.ps1` 内置 `CARGO_HOME=D:\Ai-Files\Tools\BuildEnv\sfx-tools-rust\cargo`、`RUSTUP_HOME=...\rustup`、`RUSTUP_AUTO_INSTALL=0`，并按 `vswhere` → `D:\Ai-Files\Tools\BuildEnv\vs2022-cpp` → `C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools` 的顺序找 `vcvars64.bat`；`verify.ps1` 会校验 `rustc` 为 `release: 1.99.1` / `host: x86_64-pc-windows-msvc`。
 - 可选外部依赖：FFmpeg（`SOUND_WORKBENCH_FFMPEG` 指定）、Python 3.12（授权开发服务与 AI 桥）、本地 ONNX 模型（CLAP 语义检索/音频-文本）。缺失时对应功能在界面提示不可用，不阻塞基础功能。
+- 测试用 Python 3.12：`cargo test` 的授权互操作测试需要真实 `python.exe`，由环境变量 `SFX_PYTHON312` 指定；未设置时 `scripts/verify.ps1` 与 `scripts/release.ps1` 依次用 `py.exe -3.12`、`%LOCALAPPDATA%\Programs\Python\Python312\python.exe`、`%ProgramFiles%\Python312\python.exe` 探测并写回该变量，探测不到时测试直接失败（不跳过）；直接跑 `cargo test` 时需自行设置 `SFX_PYTHON312`。源码里不写任何机器绝对路径。
 - 同机协作纪律：用户可能正在使用同一台机器——**不启动 GUI、不抢前台/鼠标键盘、不结束用户正在运行的 SFX Tools 进程**；构建与测试用低优先级（`Start-Process -PriorityClass Idle` 或等价方式）；必须目视确认的项写进回报待办。
 - 同一份素材库同时只允许一个实例（启动锁）；稳定版与 debug 版共用该锁。
 
@@ -90,5 +91,5 @@
 - check / build / dev：`.\scripts\verify.ps1 -Action check|build|dev`。
 - 测试夹具：`tools\generate-fixtures.ps1` 生成 `build\s1-samples\`（需本机 FFmpeg/FFprobe），缺失时部分 Rust 测试会失败。
 - 发版：`.\scripts\release.ps1 -Version X.Y.Z`（详见 `Get-Help .\scripts\release.ps1 -Full`）。
-- Rust 失败基线：252 通过 / 2 失败 / 7 忽略。2 项固定失败为 `licensing::tests::licensing_python_cng_interop_tamper_device_and_expiry` 与 `licensing::tests::licensing_loopback_account_activation_and_refund_roundtrip`（硬编码 `%LOCALAPPDATA%\Programs\Python\Python312\python.exe`，本机无该路径）；`model_download` 依赖回环/curl 的用例偶发网络失败，先重跑确认；出现其他失败一律视为回归，发布前必须清零。7 项 `ignored` 需要真实 FFmpeg/Python/长耗时环境。
+- Rust 失败基线：255 通过 / 0 失败 / 7 忽略。两项 `licensing` 互操作测试通过 `SFX_PYTHON312`（或脚本自动探测）拿到真实 Python 3.12，机器上没有 3.12 时这 2 项会直接失败而不是跳过，按上文补齐解释器路径即可；`model_download` 依赖回环/curl 的用例偶发网络失败，先重跑确认；出现其他失败一律视为回归，发布前必须清零。7 项 `ignored` 需要真实 FFmpeg/Python/长耗时环境。
 - 收尾：测试后清掉 `build\`、日志与一次性脚本，仓库内不留构建产物。

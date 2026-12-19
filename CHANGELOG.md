@@ -2,12 +2,38 @@
 
 > 2026-11-09 建立。自 `0.2.0` 起采用「最新版本小节 + 历史版本表」：发布稳定版时先在顶部新增 `## [x.y.z] - YYYY-MM-DD` 小节，写清新增/优化/修复与验证要点，版本号以 `package.json`（与 `src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json` 同步）为准；`0.1.60` 及更早的逐版记录保留在下方历史表归档。当前仓库目录不带 `.git`，版本规则与发布流程见 [`AGENTS.md`](AGENTS.md)「发版规程」与 `scripts/release.ps1`；有 git 且获授权时按规程提交并打 `vX.Y.Z` 标签。建立前的逐版说明回溯以本文件与知识库 `Documentation.md` 为准；0.1.21–0.1.27 曾长期只出 EXE、在工作区累积，已于 2026-11-10 分三批提交并推送，逐版内容见 `HANDOVER.md` 与知识库 `Documentation.md`。
 
-## [未发布] - 2026-12-18
+## [未发布] - 2026-12-19
+
+### 修复
+
+- **授权互操作测试不再依赖固定 Python312 路径**：`licensing_python_cng_interop_tamper_device_and_expiry` 与 `licensing_loopback_account_activation_and_refund_roundtrip` 原先硬编码 `%LOCALAPPDATA%\Programs\Python\Python312\python.exe`（本机实际装在 `%ProgramFiles%\Python312\python.exe`），两项长期失败并被当作固定基线放行。现在 `src-tauri/src/licensing.rs` 新增 `python312()`：优先使用环境变量 `SFX_PYTHON312`，否则依次探测 `%LOCALAPPDATA%\Programs\Python\Python312\python.exe`、`%ProgramFiles%\Python312\python.exe`，都找不到时直接报错（仍失败、不跳过，源码不写机器绝对路径）；`scripts/verify.ps1` 与 `scripts/release.ps1` 在未设置 `SFX_PYTHON312` 时用 `py.exe -3.12` 与上述标准位置自动探测并写回该变量，`release.ps1` 再把该变量传给低优先级测试子进程。
+- **发布脚本不再放行已知失败**：`scripts/release.ps1` 删除仅允许这 2 项 licensing 失败的 `$allowed` 白名单，任何 Rust 测试失败都会中止发版。
+
+### 整理
+
+- 失败基线同步：`AGENTS.md` 与 `README.md` 的 Rust 失败基线由「253 通过 / 2 失败 / 7 忽略（硬编码 Python312 路径）」更新为「255 通过 / 0 失败 / 7 忽略」，并补充 `SFX_PYTHON312` 与自动探测说明。
+
+### 验证
+
+- `powershell -ExecutionPolicy Bypass -File .\scripts\verify.ps1 -Action test` 自动探测出 `Python 3.12: C:\Program Files\Python312\python.exe`；首次全量 253 通过 / 2 失败（均为 `model_download` 回环/curl 偶发失败）/ 7 忽略，两项 licensing 均通过；重跑全量 **255 通过 / 0 失败 / 7 忽略**。
+
+## [0.2.4] - 2026-12-19
+
+### 修复
+
+- **出库改为按库作用域**：素材记录（`assets`）由音效库与音乐库共用，库归属在 `asset_libraries`，但「从库中删除」此前只按素材 ID 删除共用记录，导致在一个库删除后另一个库的同一条记录一并消失。现在预览与提交都带 `library`：只删除当前库的归属与当前库播放列表关联；只有素材不再属于任何库时才删除记录本体与共用收藏/标签/历史；按文件夹出库只清当前库的目录登记与常用路径；磁盘文件始终保留。Rust 单测新增 `library_tools::tests::collections_removal_of_shared_record_only_removes_the_current_library`，并把原「两库级联」用例改写为按库隔离断言；前端三处调用同步传库、确认文案按库显示。
 
 ### 整理
 
 - **根目录收口**：入口脚本 `verify.ps1`、`start-dev.cmd`、`preview.cmd` 从根目录移入 `scripts/`（与 `release.ps1` 同处），脚本内部的工作目录/产物路径改为回退到仓库根（`verify.ps1` 新增 `$RepoRoot`，两个 cmd 的 `cd /d` 改为 `%~dp0..`）；README、AGENTS.md 内的调用路径同步更新。
 - **临时工作区**：新增 `Temp/`（仅占位 `.gitkeep`），`.gitignore` 以 `Temp/*` + `!Temp/.gitkeep` 忽略其内容；AGENTS.md 新增「仓库根目录约定」：根目录只留工程配置、文档与两个编译期嵌入的 Python 桥，入口脚本进 `scripts/`，辅助工具进 `tools/`，一次性产物进 `Temp/`。
+
+### 验证
+
+- 前端 12 个文件 66 项全过；Rust 全量 **253 通过 / 2 已知 licensing 环境失败 / 7 忽略**（`licensing_python_cng_interop_tamper_device_and_expiry` 与 `licensing_loopback_account_activation_and_refund_roundtrip`，本机缺 `Python312` 路径，与既有基线一致；首次运行时因缺 `build\s1-samples` 夹具导致 31 条依赖夹具的用例失败，补跑 `tools\generate-fixtures.ps1` 后恢复）。
+- release 产物 `src-tauri\target\release\sfx-tools.exe`：19,754,496 B，`FileVersion`/`ProductVersion` 均为 `0.2.4`，SHA256 `063b0c3c2728a0a90ce0dc308e9a890df00439133e4b5ad94cbb46997385be35`，内嵌标识 `storage.json` / `D:\Apps\sfxtools` / `waveform_preheat` / `catalog_drag_processed` 齐全；`bundle.active=false`，不产安装包。
+- 安装位替换：`D:\Apps\sfxtools\app` 程序文件先整份备份到 `D:\My-Temporary\_rollback_backup_SFXTOOLS-20261219-163013`（5 文件 / 37.80 MB，保留 7 天），再覆盖 exe / README / 图标 / `SHA256SUMS.txt`；`data / library / clips / waveforms` 未改动。
+- 启动核对：界面状态栏显示「音效管理 | v0.2.4」，素材库正常渲染；替换前后库记录数一致——`assets` 11,290（音效 11,154 / 音乐 574）、`asset_libraries` 11,728、`jobs` 32、`user_metadata` 19。
 
 ## [0.2.3] - 2026-12-15
 

@@ -40,6 +40,21 @@ if(($version -notcontains 'release: 1.99.1') -or ($version -notcontains 'host: x
 }
 & $cargo --version
 if($LASTEXITCODE -ne 0){throw 'Cargo不可用'}
+# licensing 互操作测试要真实 Python 3.12：沿用外部已设的 SFX_PYTHON312，否则用 py 启动器/标准安装位置探测。
+if(-not $env:SFX_PYTHON312){
+    $pythonCandidates=@()
+    $launcher=Get-Command py.exe -ErrorAction SilentlyContinue
+    if($launcher){
+        $resolved=& $launcher.Source -3.12 -c "import sys;print(sys.executable)" 2>$null
+        if($LASTEXITCODE -eq 0 -and $resolved){$pythonCandidates+=$resolved}
+    }
+    $pythonCandidates+=@(
+        (Join-Path $env:LOCALAPPDATA 'Programs/Python/Python312/python.exe'),
+        (Join-Path $env:ProgramFiles 'Python312/python.exe')
+    )
+    foreach($candidate in $pythonCandidates){if($candidate -and (Test-Path $candidate)){$env:SFX_PYTHON312=$candidate;break}}
+}
+if($env:SFX_PYTHON312){Write-Host "Python 3.12: $env:SFX_PYTHON312"}else{Write-Warning '未探测到 Python 3.12，licensing 两项互操作测试会失败；可用 SFX_PYTHON312 指定 python.exe。'}
 if($Action -eq 'check'){
     npm run build
     if($LASTEXITCODE -ne 0){throw 'Frontend build failed'}
