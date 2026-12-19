@@ -1,70 +1,94 @@
 # AGENTS.md — SFX Tools 协作与发版约定
 
-本文件给后续接手的人/Agent 使用。项目是 Windows 本地音效与音乐素材工作台：Tauri 2 + React 19 + TypeScript + Vite + Rust（SQLite/rusqlite），单文件 release（`bundle.active=false`）。
+本文件给后续接手的人/Agent 使用，只写现状与硬约束；面向使用者的口径见 [`README.md`](README.md)。
 
-## 机器与环境纪律
+项目是 Windows 本地音效与音乐素材工作台：Tauri 2 + React 19 + TypeScript + Vite + Rust（SQLite/rusqlite），单文件 release（`src-tauri/tauri.conf.json` 中 `bundle.active=false`，不出安装包）。当前版本 `0.2.3`。
 
-- 仓库目录 `D:\Ai-Files\Repos\sfx-tools` 在 Work 与 Home(7Feng) 之间文件同步：**不要两端并行改同一文件**；本地改动直接落盘，无常驻构建服务。
-- 用户可能正在同一台机器上工作：**不启动 GUI、不抢前台/鼠标键盘、不结束用户正在运行的 SFX Tools 进程**。验证以类型检查、单测、无界面构建为主；必须目视确认的项写进回报待办。
-- 构建/测试用低优先级后台方式（`Start-Process -PriorityClass Idle` 或等价方式），避免卡用户当前操作；release 构建前清掉 `SW_FFMPEG_PATH` / `SOUND_WORKBENCH_FFMPEG`，避免把开发机 FFmpeg 路径打进产物。
-- 本项目当前**没有 `.git`**：不要擅自 `git init`、提交或推送；只有用户明确授权且 `.git` 存在时才 commit/tag/push。
-- 仓库只使用本机工具链，不新增全局依赖；MSVC/Rust 路径只通过探测获取（`vswhere` → `D:\Ai-Files\Tools\BuildEnv\vs2022-cpp` → `C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools`），不要硬编码单机路径写死到彼此覆盖。Rust 固定 `1.99.1-x86_64-pc-windows-msvc`（`CARGO_HOME=D:\Ai-Files\Tools\BuildEnv\sfx-tools-rust\cargo`、`RUSTUP_HOME=D:\Ai-Files\Tools\BuildEnv\sfx-tools-rust\rustup`，`RUSTUP_AUTO_INSTALL=0`）。
+## 目录职责
 
-## 数据与稳定版路径
+- `src/`：React + TypeScript 前端源码（素材库、波形播放、音频工具、设置、管理窗口），产物 `dist/` 可再生、不手改。
+- `src-tauri/src/`：Rust 后端源码（`storage.rs` 数据根、`catalog.rs` 目录库、`player.rs` 试听、`audio_tools.rs` 派生工具等）。
+- `src-tauri/capabilities/`：Tauri 权限声明，改动需同步后端命令清单。
+- `src-tauri/target/`、`src-tauri/gen/`：cargo/tauri 生成物，可再生、不手改、不进版本库。
+- `test/`：前端 `node:test` 单测（`*.test.ts`，走 `npm test`）。
+- `tests/`：早期验收脚本（`.mjs`、`.py`），未接入 `npm test`，只有明确需要时手工运行。
+- `tools/`：辅助脚本——`generate-fixtures.ps1`（合成测试夹具）、`backup-catalog.py`、`evaluate-audio-retrieval.py`、`license-dev-service.py`（本地授权开发服务）。
+- `assets/`：品牌图、`icons/`、UCS 分类表、评测样例。
+- `docs/images/`：README 截图；`docs/development-log.md`：早期开发记录归档。
+- `scripts/`：唯一入口脚本目录——`start-dev.cmd`、`preview.cmd`、`verify.ps1`、`release.ps1`。
+- `Temp/`：本地一次性产物（`.gitignore` 忽略，只留占位 `.gitkeep`），可随时清空。
+- 仓库根只放工程配置与文档（`.gitignore`、`package.json`、`package-lock.json`、`tsconfig.json`、`index.html`、`rust-toolchain.toml`、`README.md`、`CHANGELOG.md`、`AGENTS.md`、`THIRD-PARTY-NOTICES.md`），以及两个被 Rust 编译期 `include_str!` 嵌入的 Python 桥（`ai_bridge.py`、`audio_text_bridge.py`，移动会编译失败）。
 
-- 运行数据统一落在 `D:\Apps\sfxtools\` 五子目录：`app\`（程序本体，只读）、`data\`（`storage.json`、WebView2 布局、日志、授权、备份等）、`library\`（`catalog.sqlite`）、`waveforms\`（波形/频谱缓存，可再生）、`clips\`（音频工具结果、叠层渲染、拖拽临时片段）。
-- 引导配置固定为 `D:\Apps\sfxtools\data\storage.json`；自定义 `data / library / waveforms / clips` 路径保存后**下次启动生效**，不自动搬数据。
-- 兼容入口：`D:\sfxtools` 已改为指向 `D:\Apps\sfxtools` 的 Junction，只为接住旧脚本/旧文档里的绝对路径，不要在它下面新建文件。
-- 旧版数据只在迁移时**复制**读取：`%LOCALAPPDATA%\local.sfxtools.desktop`、`%APPDATA%\sfx-tools`、旧 exe 目录、junction `D:\My-Software\Tools\SFX Tools` 与旧备份已于 2026-12-15 经用户确认清理，不再保留回滚副本；首次迁移结果 `D:\Apps\sfxtools\data\migration-report.json` 仍由程序读写（设置页展示），不要删除。
-- 稳定版安装位置 `D:\Apps\sfxtools\app\`：`SFX Tools.exe`、`README.md`、`sfx-tools.ico`、`SHA256SUMS.txt`；桌面只有「SFX Tools」一个快捷方式，指向它（与 `D:\Ai-Files\Tools\DesktopShortcuts\shortcuts.json` 一致）。原「SFX Tools（稳定版）」重复快捷方式、「SFX Tools」源码快捷版及两端 `src-tauri\target\debug` 构建产物已于 2026-12-16 取消并清理；源码调试只能手动运行 `scripts\start-dev.cmd`。稳定版与 debug 共用启动锁，不能同时打开。
+## 命名
 
-## 仓库根目录约定
+- 仓库名 / npm 包名 / crate 名均为 `sfx-tools`；构建产物 `src-tauri/target/release/sfx-tools.exe`。
+- 发布产物名 `SFX Tools.exe`（`productName` 为 `SFX Tools`）；应用标识 `local.sfxtools.desktop`（沿用旧标识以承接数据迁移，不改）。
+- 主分支 `main`，发版标签 `vX.Y.Z`。
+- 版本号不写进目录名与文件名，由三处版本声明与 tag 承载。
 
-- 根目录只放工程配置与文档：`.gitignore`、`package.json`、`package-lock.json`、`tsconfig.json`、`index.html`、`rust-toolchain.toml`、`README.md`、`CHANGELOG.md`、`AGENTS.md`、`THIRD-PARTY-NOTICES.md`，以及两个被 Rust 编译期 `include_str!` 嵌入的 Python 桥（`ai_bridge.py`、`audio_text_bridge.py`）。不往根目录新增零散脚本、日志或临时文件。
-- 入口与维护脚本一律放 `scripts/`：`start-dev.cmd`（开发启动）、`preview.cmd`（浏览器预览）、`verify.ps1`（check/test/build/dev 验证）、`release.ps1`（发版）；辅助工具放 `tools/`。
-- 一次性产物、实验脚本、临时日志放 `Temp/`：已在 `.gitignore` 忽略（只保留占位 `Temp/.gitkeep`），不入库，可随时清空；需要跨机共享的文件不要放这里。
+## 分支与提交信息
 
-## 常用验证命令
+- trunk-based：改动直接提交到 `main`，不长期开分支；一次提交只含一个完整目的，可单独回滚。
+- 提交信息用中文，现状写法为 `<type>: <主题>`（如 `chore: 根目录收口…`）或 `<版本号>: <主题>`（如 `0.2.3: 数据根迁到 D:\Apps\sfxtools`）；格式化/搬文件不与功能混提。
+- 远端为 `origin` → `https://github.com/l7feng/sfx-tools.git`。**未获用户授权不 push、不改写历史、不 force push**。
+- 仓库目录 `D:\Ai-Files\Repos\sfx-tools` 在 Work 与 Home(7Feng) 两端经 Syncthing 同步：不要两端并行改同一文件。
 
-- 前端：`npm test`（`node --experimental-strip-types --test "test/*.test.ts"`）、`npx tsc --noEmit`、`npm run build`（`tsc && vite build`）。
-- Rust：`cargo test --manifest-path src-tauri/Cargo.toml --no-fail-fast`（通过 `scripts\verify.ps1 -Action test` 或 `scripts\release.ps1` 自动加载 MSVC/Rust 环境）。
-- 测试夹具：`build/s1-samples/` 由 `tools/generate-fixtures.ps1` 用本机 FFmpeg 生成；缺失时部分 Rust 测试会失败，先运行该脚本（可重建，测试后可按需清理 `build\`）。
-- 当前基线（2026-12-15，v0.2.2）：前端 12 个文件 / 66 项全过；Rust 252 通过 / 2 失败 / 7 忽略。2 项失败固定为 `licensing::tests::licensing_python_cng_interop_tamper_device_and_expiry` 与 `licensing::tests::licensing_loopback_account_activation_and_refund_roundtrip`（硬编码 `%LOCALAPPDATA%\Programs\Python\Python312\python.exe`，本机无该路径）；若出现其他失败（包括 `model_download` 依赖回环/curl 的偶发网络失败），先重跑该用例确认，发布前必须清零非已知失败。7 项 `ignored` 需要真实 FFmpeg/Python/长耗时环境。
-- 每次功能/修复提交都应同步更新 `README.md` 里的测试口径与版本号（若变更）。
-- 测试完成后不要留下 `build\`、日志或一次性脚本在仓库内；仓库内不写构建产物。
+## 开发与运行
 
-## 发版规程
+- 开发启动：`scripts\start-dev.cmd`（加载 MSVC 环境后跑 `npm run tauri dev`，Vite 在 `127.0.0.1:5173`）；`scripts\start-dev.cmd --check` 只校验 `cl.exe`/`link.exe`/`rustc`/`cargo`，不启动应用。
+- 浏览器预览：`scripts\preview.cmd` 或 `npm run dev`（`http://127.0.0.1:5173/`，素材库页面加 `?catalog`）；浏览器里没有 Tauri 原生命令，素材库/波形/拖出只能在原生窗口验证。
+- 环境要求：Node.js 22+（`npm test` 依赖 `--experimental-strip-types`）、Rust `1.99.1-x86_64-pc-windows-msvc`（见 `rust-toolchain.toml`）、MSVC C++ 生成工具与 Windows SDK、WebView2 Runtime。
+- 工具链路径不硬编码到业务代码：`scripts/verify.ps1` 与 `scripts/release.ps1` 内置 `CARGO_HOME=D:\Ai-Files\Tools\BuildEnv\sfx-tools-rust\cargo`、`RUSTUP_HOME=...\rustup`、`RUSTUP_AUTO_INSTALL=0`，并按 `vswhere` → `D:\Ai-Files\Tools\BuildEnv\vs2022-cpp` → `C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools` 的顺序找 `vcvars64.bat`；`verify.ps1` 会校验 `rustc` 为 `release: 1.99.1` / `host: x86_64-pc-windows-msvc`。
+- 可选外部依赖：FFmpeg（`SOUND_WORKBENCH_FFMPEG` 指定）、Python 3.12（授权开发服务与 AI 桥）、本地 ONNX 模型（CLAP 语义检索/音频-文本）。缺失时对应功能在界面提示不可用，不阻塞基础功能。
+- 同机协作纪律：用户可能正在使用同一台机器——**不启动 GUI、不抢前台/鼠标键盘、不结束用户正在运行的 SFX Tools 进程**；构建与测试用低优先级（`Start-Process -PriorityClass Idle` 或等价方式）；必须目视确认的项写进回报待办。
+- 同一份素材库同时只允许一个实例（启动锁）；稳定版与 debug 版共用该锁。
 
-### 什么时候升版本号
+## 构建与打包
 
-- **日常 debug / 开发迭代不动版本号**；只有准备更新「稳定版」时才发版。
-- 稳定版版本号遵循 SemVer（`MAJOR.MINOR.PATCH`）：
-  - 有新功能、用户可感知的行为/流程改进 → 升 **MINOR**（如 `0.2.0` → `0.3.0`）；
-  - 只有缺陷修复或纯文案/细节修正 → 升 **PATCH**（如 `0.2.0` → `0.2.1`）；
-  - 同一批既有功能又有修复 → 按 **MINOR** 升；
-  - `MAJOR` 暂不使用（除非用户明确要求）。
-- 版本号必须同步四处：`package.json`、`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json`（三处为准），并同步锁文件 `package-lock.json`（前两处 `version`）与 `src-tauri/Cargo.lock` 的 `sfx-tools` 包版本、`README.md` 的「当前版本」。
-- `CHANGELOG.md` 必须新增 `## [X.Y.Z] - YYYY-MM-DD` 小节（最新在上），写清新增/优化/修复与验证要点；历史表格保留在下方作为归档。
-- 不发布没有 CHANGELOG 条目的版本。
+- release 单文件：`npm run tauri -- build --no-bundle`，产物 `src-tauri\target\release\sfx-tools.exe`；`bundle.active=false`，不产出安装包。
+- debug：`powershell -ExecutionPolicy Bypass -File .\scripts\verify.ps1 -Action build`，产物 `src-tauri\target\debug\sfx-tools.exe`。
+- 构建前清掉 `SW_FFMPEG_PATH` / `SOUND_WORKBENCH_FFMPEG`，避免把开发机 FFmpeg 路径打进产物。
+- 产物校验必须同时满足：构建日志含 `Finished release profile` 与 `Built application at:` 且退出码 0；`FileVersion`/`ProductVersion` 等于目标版本；记录字节数、修改时间、SHA256；二进制可检索到关键标识（至少 `storage.json`、`D:\Apps\sfxtools`、`waveform_preheat`、`catalog_drag_processed`）。若产物修改时间早于本次构建开始时间，需在回报中写明（cargo 判定无需重编）。
+- 现行发布位置 `D:\Apps\sfxtools\app\`：`SFX Tools.exe`、`README.md`、`sfx-tools.ico`、`SHA256SUMS.txt`；`D:\Ai-Files\Tools\Exe` 仅作旧版归档，不再作为打包出口或回滚入口。
+- `SHA256SUMS.txt` 格式 `<sha256小写>  SFX Tools.exe`，LF 换行，兼容 `sha256sum -c`。
+- 桌面只有一个「SFX Tools」快捷方式，指向 `D:\Apps\sfxtools\app\SFX Tools.exe`（工作目录 `D:\Apps\sfxtools\app`、图标 `D:\Ai-Files\Repos\sfx-tools\assets\icons\app.ico`）；权威清单在 `D:\Ai-Files\Tools\DesktopShortcuts\shortcuts.json`。
 
-### 发布顺序（测试 → 构建 → 校验 → 备份 → 更新稳定版 → 回报）
+## 版本与发版
 
-推荐直接使用 `scripts/release.ps1`（详见 `Get-Help ./scripts/release.ps1 -Full`）：
+- SemVer（`MAJOR.MINOR.PATCH`）：日常开发/调试不动版本号，只有更新稳定版才发版；新功能或用户可感知的行为改进升 MINOR，纯修复/文案升 PATCH，两者都有按 MINOR，`MAJOR` 暂不使用。
+- 版本同步点：`package.json`、`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json`（三处为准），并同步 `package-lock.json`、`src-tauri/Cargo.lock` 的 `sfx-tools` 包版本、`README.md` 的「当前版本」、本文件首段版本号。
+- `CHANGELOG.md`：顶部维护 `## [未发布] - YYYY-MM-DD`，小节用「新增 / 优化 / 修复 / 整理」；发版改为 `## [x.y.z] - YYYY-MM-DD`，最新在上。不发布没有 CHANGELOG 条目的版本。
+- 发布顺序（测试 → 构建 → 校验 → 备份 → 更新稳定版 → 回报）：`powershell -ExecutionPolicy Bypass -File .\scripts\release.ps1 -Version X.Y.Z`；脚本支持 `-SkipTests`（复用已通过的测试）、`-SkipDeploy`（只构建校验）、`-GitCommit`（提交并打 `vX.Y.Z` 标签）。
+- 备份：覆盖前把现有 `D:\Apps\sfxtools\app\SFX Tools.exe` 复制为 `SFX Tools.exe.<YYYYMMDD-HHMM>.bak`，同目录只留最近一份。
+- 稳定版 exe 正在运行或无法覆盖时**绝不结束用户进程**：中止更新并如实回报，待用户关闭后重跑。
+- 回滚：用该 `.bak` 覆盖回 `SFX Tools.exe`。
 
-1. **升版本与文档**：运行 `powershell -ExecutionPolicy Bypass -File .\scripts\release.ps1 -Version X.Y.Z`（脚本会校验并同步版本文件；`CHANGELOG.md` 必须已存在 `[X.Y.Z]` 小节），或手工按上节改齐后再运行脚本（不带 `-Version`）。
-2. **测试**：脚本依次执行前端 `npm test`、`npm run build`（含 tsc）与低优先级 `cargo test --no-fail-fast`；Rust 只允许上述 2 个已知 licensing 环境失败，其余任何失败（含编译错误、网络用例偶发失败）都必须中止发版并修复/重跑。
-3. **构建**：低优先级执行 `npm.cmd run tauri -- build --no-bundle`（固定 Rust 工具链 + 自动探测 MSVC，清理 FFmpeg 环境变量），产物为 `src-tauri\target\release\sfx-tools.exe`。
-4. **校验**：必须同时满足：
-   - 构建日志（stdout/stderr）包含 `Finished release profile` 与 `Built application at:`，且退出码为 0；
-   - 产物 `FileVersion` / `ProductVersion` 等于 `X.Y.Z`；
-   - 记录产物字节数、修改时间、SHA256；
-   - 二进制可检索到关键逻辑标识（至少 `storage.json`、`D:\Apps\sfxtools`、`waveform_preheat`、`catalog_drag_processed`）；若产物修改时间早于本次构建开始时间（cargo 判定无需重编）要明确记录。
-5. **备份**：覆盖稳定版前，把现有 `D:\Apps\sfxtools\app\SFX Tools.exe` 复制为 `SFX Tools.exe.<YYYYMMDD-HHMM>.bak`（同目录只保留最近一份备份）。**若稳定版 exe 正在运行或无法覆盖，绝不结束用户进程**：中止更新并如实回报，待用户关闭后重跑（脚本支持 `-SkipTests` 复用已通过的测试）。
-6. **更新稳定版**：覆盖 `D:\Apps\sfxtools\app\` 的 `SFX Tools.exe`、`README.md`、`sfx-tools.ico`、`SHA256SUMS.txt`（格式 `<sha256小写>  SFX Tools.exe`，LF 换行，兼容 `sha256sum -c`）；核对桌面「SFX Tools」快捷方式指向该 exe、工作目录 `D:\Apps\sfxtools\app`、图标 `D:\Ai-Files\Repos\sfx-tools\assets\icons\app.ico`（若目标变化则更新快捷方式）；复制后复核稳定版 SHA256 与版本。权威快捷方式清单在 `D:\Ai-Files\Tools\DesktopShortcuts\shortcuts.json`（SFX Tools 条目 target 指向 `D:\Apps\sfxtools\app\SFX Tools.exe`）。
-7. **Git（仅当可用且获授权）**：仓库存在 `.git` 且用户授权时，在发布提交中提交本次改动并打标签 `vX.Y.Z`（脚本 `-GitCommit`）；没有 `.git` 时跳过并在回报中写明，**不要 `git init`**。
-8. **回报**：列出本轮改动、测试结果（前端/Rust 计数，已知失败与处理）、release 产物的路径/版本/大小/修改时间/SHA256、稳定版与备份文件名、快捷方式状态、旧数据/旧目录清理情况、未验证的实机交互项与遗留风险。
+## 运行数据落点
 
-### 回滚
+- 运行数据根固定为 `D:\Apps\sfxtools\`，五子目录含义不变：`app\`（程序本体，只读）、`data\`（`storage.json`、WebView2 布局、日志、授权、备份）、`library\`（`catalog.sqlite`）、`waveforms\`（波形/频谱缓存，可再生）、`clips\`（音频工具结果、叠层渲染、拖拽临时片段）。
+- 引导配置固定 `D:\Apps\sfxtools\data\storage.json`（即使改了 data 路径也从这里读）。
+- 自定义 `data / library / waveforms / clips` 路径保存后**下次启动生效**，不自动搬数据；路径不可用时回退默认并提示。
+- 路径常量单点集中在 `src-tauri/src/storage.rs::DEFAULT_BASE`，其余位置不重复硬编码；源码仓内不落运行数据。
+- D 盘不可写时才回退 `%LOCALAPPDATA%\local.sfxtools.desktop\`，回退后仍是同一套五子目录结构。
+- `data\migration-report.json` 由程序读写、设置页展示，不要删除。
+- 完整备份 = 退出程序后复制整个 `D:\Apps\sfxtools\`；设置页「数据备份」产出 `VACUUM INTO` 快照 + `settings.json` + `manifest.json`。
 
-- 退出新版后，用稳定版目录内的 `SFX Tools.exe.<YYYYMMDD-HHMM>.bak` 覆盖回 `SFX Tools.exe`。旧安装目录 `D:\Ai-Files\Tools\Exe\07-SFX Tools（音效管理）\sfx-tools-v0.1.60\` 已于 2026-12-15 清理，不能再作为回滚入口。
-- 旧 AppData、旧 exe 目录与旧备份已于 2026-12-15 清理；新版写入 `D:\Apps\sfxtools\` 的新数据不会自动回流旧库（旧库已不在）。
+## 禁止进仓与禁止改动
+
+- 禁止进仓（`.gitignore` 已覆盖）：`node_modules/`、`dist/`、`build/`、`target/`、`src-tauri/gen/`、`Temp/*`、`*.log`、`*.sqlite*` / `*.db`、`*.bak` / `*.bak-*`、`.env` / `.env.*`、`*.pem` / `*.key` / `*.pfx` / `*.p12` / `*.dpapi`、`*.sync-conflict-*`、`__pycache__/`。
+- 不手改：`dist/`、`src-tauri/target/`、`src-tauri/gen/`、`node_modules/`。
+- 锁文件（`package-lock.json`、`src-tauri/Cargo.lock`）只在版本同步或依赖变更时改，不手工编辑。
+- 一次性产物、实验脚本、临时日志放 `Temp/`，不入库、不跨机共享。
+- 判据：一条路径能否进仓，看它能否由仓库内容确定性重建。
+
+## 常用命令
+
+- 依赖安装：`npm install`。
+- 前端单测：`npm test`（`node --experimental-strip-types --test "test/*.test.ts"`），当前 12 个文件 / 66 项全过。
+- 前端类型检查与构建：`npm run build`（`tsc && vite build` → `dist/`）。
+- Rust 单测：`powershell -ExecutionPolicy Bypass -File .\scripts\verify.ps1 -Action test`（自动加载 MSVC + 固定 Rust 工具链）。
+- check / build / dev：`.\scripts\verify.ps1 -Action check|build|dev`。
+- 测试夹具：`tools\generate-fixtures.ps1` 生成 `build\s1-samples\`（需本机 FFmpeg/FFprobe），缺失时部分 Rust 测试会失败。
+- 发版：`.\scripts\release.ps1 -Version X.Y.Z`（详见 `Get-Help .\scripts\release.ps1 -Full`）。
+- Rust 失败基线：252 通过 / 2 失败 / 7 忽略。2 项固定失败为 `licensing::tests::licensing_python_cng_interop_tamper_device_and_expiry` 与 `licensing::tests::licensing_loopback_account_activation_and_refund_roundtrip`（硬编码 `%LOCALAPPDATA%\Programs\Python\Python312\python.exe`，本机无该路径）；`model_download` 依赖回环/curl 的用例偶发网络失败，先重跑确认；出现其他失败一律视为回归，发布前必须清零。7 项 `ignored` 需要真实 FFmpeg/Python/长耗时环境。
+- 收尾：测试后清掉 `build\`、日志与一次性脚本，仓库内不留构建产物。

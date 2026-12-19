@@ -117,7 +117,7 @@
 
 ### 版本记录
 
-- 发布规则与顺序见 [`AGENTS.md`](AGENTS.md)「发版规程」；发布脚本为 [`scripts/release.ps1`](scripts/release.ps1)（日常 debug 不动版本号；稳定版新功能升 MINOR、修复升 PATCH；同步 `package.json` / `src-tauri/Cargo.toml` / `src-tauri/tauri.conf.json` 并写 CHANGELOG；无 `.git` 时不擅自初始化，git 可用且获授权时提交并打 `vX.Y.Z` 标签）。
+- 发布规则与顺序见 [`AGENTS.md`](AGENTS.md)「版本与发版」；发布脚本为 [`scripts/release.ps1`](scripts/release.ps1)（日常 debug 不动版本号；稳定版新功能升 MINOR、修复升 PATCH；同步 `package.json` / `src-tauri/Cargo.toml` / `src-tauri/tauri.conf.json` 并写 CHANGELOG；有 `.git` 且获授权时提交并打 `vX.Y.Z` 标签，推送需额外授权）。
 - 逐版变更见 [`CHANGELOG.md`](CHANGELOG.md)（0.2.0 起为版本次节 + 历史版本表）。
 - 旧版 README（原本的仓库首页与早期开发阶段记录）原样归档在 [`docs/development-log.md`](docs/development-log.md)。
 
@@ -212,7 +212,7 @@ sfx-tools/
 │  ├─ preview.cmd                # 浏览器预览
 │  └─ verify.ps1                 # check / test / build / dev 验证入口
 ├─ Temp/                         # 本地临时工作区（.gitignore 忽略，仅占位 .gitkeep，不入库）
-├─ AGENTS.md                     # 协作约定与「发版规程」（含机器纪律、数据路径、回滚）
+├─ AGENTS.md                     # 协作约定与发版规则（含目录职责、数据路径、回滚）
 ├─ CHANGELOG.md                  # 逐版变更记录（0.2.0 起版本小节 + 历史表）
 ├─ THIRD-PARTY-NOTICES.md        # 第三方组件许可说明（工作稿）
 ├─ rust-toolchain.toml / tsconfig.json / index.html / package.json
